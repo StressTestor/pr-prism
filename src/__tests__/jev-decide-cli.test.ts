@@ -3,7 +3,8 @@
  * and repository resolution. The real Jev provider class is replaced with a
  * recording fake so no test can reach the TypeSafe API.
  */
-import { existsSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import { Command } from "commander";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -25,7 +26,9 @@ vi.mock("../decisions/jev-provider.js", async (importOriginal) => {
 });
 
 import { registerDecideCommand } from "../cli/commands/decide.js";
+import { registerPipelineCommand } from "../cli/commands/pipeline.js";
 import { JevDecisionStore } from "../decisions/decision-store.js";
+import { loadOdysseusEvaluationInventory } from "../decisions/evaluation-study.js";
 import { prepareJevFirstState } from "../decisions/triage-v2.js";
 import { STORED_BODY_SNIPPET_MAX_CHARS } from "../store.js";
 import type { PRItem } from "../types.js";
@@ -341,5 +344,191 @@ describe("Jev input truncation is reported truthfully", () => {
     } finally {
       store.close();
     }
+  });
+});
+
+describe("decide show/status resolve the repository instead of assuming one", () => {
+  let fixture: JevCliFixture;
+  let logSpy: ReturnType<typeof vi.spyOn>;
+  let logged: string[];
+
+  beforeEach(() => {
+    logged = [];
+    logSpy = vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => {
+      logged.push(args.map(String).join(" "));
+    });
+  });
+
+  afterEach(() => {
+    logSpy.mockRestore();
+    fixture?.cleanup();
+  });
+
+  async function seedMockDecision(f: JevCliFixture, number: number): Promise<void> {
+    await runInFixture(f, () =>
+      program().parseAsync([
+        "node",
+        "prism",
+        "decide",
+        "evaluate",
+        String(number),
+        "--mock",
+        "--db",
+        f.dbPath,
+        "--decisions-db",
+        f.decisionsDbPath,
+      ]),
+    );
+    logged.length = 0;
+  }
+
+  it("status reads decisions for the repo configured in prism.config.yaml", async () => {
+    fixture = createJevCliFixture({ items: [{ number: 21 }] });
+    await seedMockDecision(fixture, 21);
+
+    await runInFixture(fixture, () =>
+      program().parseAsync(["node", "prism", "decide", "status", "--json", "--decisions-db", fixture.decisionsDbPath]),
+    );
+
+    const metrics = JSON.parse(logged.join("\n"));
+    expect(metrics.repo).toBe("fixture-owner/fixture-repo");
+    expect(metrics.totalDecisions).toBe(1);
+  });
+
+  it("show finds a decision for the configured repo without --repo", async () => {
+    fixture = createJevCliFixture({ items: [{ number: 22 }] });
+    await seedMockDecision(fixture, 22);
+
+    await runInFixture(fixture, () =>
+      program().parseAsync([
+        "node",
+        "prism",
+        "decide",
+        "show",
+        "22",
+        "--json",
+        "--decisions-db",
+        fixture.decisionsDbPath,
+      ]),
+    );
+
+    const decision = JSON.parse(logged.join("\n"));
+    expect(decision.item.repo).toBe("fixture-owner/fixture-repo");
+    expect(decision.item.number).toBe(22);
+  });
+
+  it("status fails loud asking for --repo when no config and no --repo is given", async () => {
+    fixture = createJevCliFixture({ items: [{ number: 23 }] });
+    await seedMockDecision(fixture, 23);
+    rmSync(join(fixture.dir, "prism.config.yaml"));
+
+    await expect(
+      runInFixture(fixture, () =>
+        program().parseAsync([
+          "node",
+          "prism",
+          "decide",
+          "status",
+          "--json",
+          "--decisions-db",
+          fixture.decisionsDbPath,
+        ]),
+      ),
+    ).rejects.toThrow(/--repo/);
+    expect(logged.join("\n")).not.toContain("odysseus");
+  });
+
+  it("an explicit --repo still wins over the configured repo", async () => {
+    fixture = createJevCliFixture({ items: [{ number: 24 }] });
+    await seedMockDecision(fixture, 24);
+
+    await runInFixture(fixture, () =>
+      program().parseAsync([
+        "node",
+        "prism",
+        "decide",
+        "status",
+        "--json",
+        "--repo",
+        "someone-else/other",
+        "--decisions-db",
+        fixture.decisionsDbPath,
+      ]),
+    );
+
+    const metrics = JSON.parse(logged.join("\n"));
+    expect(metrics.repo).toBe("someone-else/other");
+    expect(metrics.totalDecisions).toBe(0);
+  });
+});
+
+describe("evaluation-study inventory has no built-in repository", () => {
+  it("rejects a call without a repo before opening any database", () => {
+    expect(() =>
+      loadOdysseusEvaluationInventory({
+        canonicalDbPath: "/nonexistent/canonical.db",
+        sidecarDbPath: "/nonexistent/sidecar.db",
+        qwenRouterDbPath: "/nonexistent/router.db",
+      } as Parameters<typeof loadOdysseusEvaluationInventory>[0]),
+    ).toThrow(/repo is required/);
+  });
+});
+
+describe("pipeline status counts decisions for the configured repo", () => {
+  let fixture: JevCliFixture;
+  let logSpy: ReturnType<typeof vi.spyOn>;
+  let logged: string[];
+
+  beforeEach(() => {
+    logged = [];
+    logSpy = vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => {
+      logged.push(args.map(String).join(" "));
+    });
+  });
+
+  afterEach(() => {
+    logSpy.mockRestore();
+    fixture?.cleanup();
+  });
+
+  it("reports the decision stored under prism.config.yaml's repo without --repo", async () => {
+    fixture = createJevCliFixture({ items: [{ number: 31 }] });
+    await runInFixture(fixture, () =>
+      program().parseAsync([
+        "node",
+        "prism",
+        "decide",
+        "evaluate",
+        "31",
+        "--mock",
+        "--db",
+        fixture.dbPath,
+        "--decisions-db",
+        fixture.decisionsDbPath,
+      ]),
+    );
+    logged.length = 0;
+
+    const p = new Command();
+    p.exitOverride();
+    registerPipelineCommand(p);
+    await runInFixture(fixture, () =>
+      p.parseAsync([
+        "node",
+        "prism",
+        "pipeline",
+        "status",
+        "--json",
+        "--db",
+        fixture.dbPath,
+        "--decisions-db",
+        fixture.decisionsDbPath,
+        "--queue-db",
+        fixture.queueDbPath,
+      ]),
+    );
+
+    const status = JSON.parse(logged.join("\n"));
+    expect(status.databases.decisionsDb.decisions).toBe(1);
   });
 });

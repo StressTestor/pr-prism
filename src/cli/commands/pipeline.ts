@@ -25,7 +25,8 @@ import { createPipelineContext } from "../../pipeline.js";
 import { DurableReviewQueue } from "../../review-queue.js";
 import type { PRItem } from "../../types.js";
 import { getDatabasePath, getDecisionsDatabasePath, getQueueDatabasePath } from "../shared/paths.js";
-import { openDecisionStore, openReviewQueue, requireRepo, warnSkipped } from "../shared/stores.js";
+import { resolveRepoOrThrow } from "../shared/repo.js";
+import { openDecisionStore, openReviewQueue, warnSkipped } from "../shared/stores.js";
 
 function extractNoul(answer: unknown): number | undefined {
   if (!answer) return undefined;
@@ -89,7 +90,7 @@ export function registerPipelineCommand(program: Command): void {
       }
 
       if (existsSync(decisionsDbPath)) {
-        const repo = requireRepo(opts.repo);
+        const repo = resolveRepoOrThrow(opts.repo);
         try {
           const jevStore = new JevDecisionStore(decisionsDbPath);
           const decisions = jevStore.getAllDecisions(repo);
@@ -235,7 +236,7 @@ export function registerPipelineCommand(program: Command): void {
       }
 
       if (existsSync(decisionsDbPath)) {
-        const repo = requireRepo(opts.repo);
+        const repo = resolveRepoOrThrow(opts.repo);
         try {
           const jevStore = new JevDecisionStore(decisionsDbPath);
           decisions = jevStore.getAllDecisions(repo).length;

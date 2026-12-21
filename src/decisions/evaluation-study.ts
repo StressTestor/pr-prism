@@ -53,9 +53,12 @@ export function loadOdysseusEvaluationInventory(paths: {
   canonicalDbPath: string;
   sidecarDbPath: string;
   qwenRouterDbPath: string;
-  repo?: string;
+  repo: string;
 }): EnrichedEvaluationItem[] {
-  const repo = paths.repo || "odysseus-dev/odysseus";
+  const repo = paths.repo;
+  if (!repo) {
+    throw new Error("loadOdysseusEvaluationInventory: repo is required (owner/name)");
+  }
 
   const canonicalDb = new Database(paths.canonicalDbPath, { readonly: true });
   const sidecarDb = new Database(paths.sidecarDbPath, { readonly: true });

@@ -1,6 +1,5 @@
 import { existsSync } from "node:fs";
 import { JevDecisionStore } from "../../decisions/decision-store.js";
-import { resolveRepos } from "../../pipeline.js";
 import { DurableReviewQueue } from "../../review-queue.js";
 
 function describeError(e: unknown): string {
@@ -38,13 +37,4 @@ export function openReviewQueue(dbPath: string): DurableReviewQueue | undefined 
  */
 export function warnSkipped(what: string, e: unknown): void {
   process.stderr.write(`warning: could not read ${what}: ${describeError(e)}\n`);
-}
-
-/** Repository from --repo, else the first configured repository. Never guesses. */
-export function requireRepo(repoOverride?: string): string {
-  const [repo] = resolveRepos(repoOverride);
-  if (!repo) {
-    throw new Error("no repository configured. pass --repo owner/name or set `repo` in prism.config.yaml");
-  }
-  return repo;
 }

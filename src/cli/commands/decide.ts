@@ -15,6 +15,7 @@ import { createPipelineContext } from "../../pipeline.js";
 import { STORED_BODY_SNIPPET_MAX_CHARS } from "../../store.js";
 import type { PRItem } from "../../types.js";
 import { getDatabasePath, getDecisionsDatabasePath } from "../shared/paths.js";
+import { resolveRepoOrThrow } from "../shared/repo.js";
 
 /**
  * Stored items carry a body snippet capped at STORED_BODY_SNIPPET_MAX_CHARS
@@ -196,6 +197,7 @@ export function registerDecideCommand(program: Command): void {
     .option("--json", "Output JSON to stdout")
     .action(async (numberArg: string, opts) => {
       const num = parseInt(numberArg, 10);
+      const repo = resolveRepoOrThrow(opts.repo);
       const decisionsDbPath = getDecisionsDatabasePath(opts.decisionsDb);
       if (!existsSync(decisionsDbPath)) {
         console.log(chalk.yellow(`No decisions database found at ${decisionsDbPath}`));
@@ -204,7 +206,6 @@ export function registerDecideCommand(program: Command): void {
 
       const jevStore = new JevDecisionStore(decisionsDbPath);
       try {
-        const repo = opts.repo || "odysseus-dev/odysseus";
         const decision = jevStore.getDecision(repo, opts.type as "pr" | "issue", num);
         if (!decision) {
           console.log(chalk.yellow(`No decision recorded for ${opts.type} #${num} in ${decisionsDbPath}`));
@@ -249,6 +250,7 @@ export function registerDecideCommand(program: Command): void {
     .option("--decisions-db <path>", "Path to Jev decisions SQLite database")
     .option("--json", "Output JSON to stdout")
     .action(async (opts) => {
+      const repo = resolveRepoOrThrow(opts.repo);
       const decisionsDbPath = getDecisionsDatabasePath(opts.decisionsDb);
       if (!existsSync(decisionsDbPath)) {
         console.log(chalk.yellow(`No decisions database found at ${decisionsDbPath}`));
@@ -257,7 +259,6 @@ export function registerDecideCommand(program: Command): void {
 
       const jevStore = new JevDecisionStore(decisionsDbPath);
       try {
-        const repo = opts.repo || "odysseus-dev/odysseus";
         const decisions = jevStore.getAllDecisions(repo);
 
         const categoryCounts: Record<string, number> = {};
