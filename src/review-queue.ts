@@ -213,7 +213,21 @@ export interface AccountUsageSummary {
 export class DurableReviewQueue {
   private db: Database.Database;
 
-  constructor(dbPath: string = ":memory:") {
+  /**
+   * Open an existing queue database read-only, for inspection such as --dry-run.
+   * Never creates the file, runs migrations or changes pragmas; any write throws.
+   * SQLite may still create -wal/-shm sidecar files next to a WAL-mode database.
+   */
+  public static openReadOnly(dbPath: string): DurableReviewQueue {
+    return new DurableReviewQueue(dbPath, { readOnly: true });
+  }
+
+  constructor(dbPath: string = ":memory:", options: { readOnly?: boolean } = {}) {
+    if (options.readOnly) {
+      this.db = new Database(dbPath, { readonly: true, fileMustExist: true });
+      this.db.pragma("busy_timeout = 5000");
+      return;
+    }
     if (dbPath !== ":memory:") {
       mkdirSync(dirname(dbPath), { recursive: true });
     }

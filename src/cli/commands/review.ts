@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import chalk from "chalk";
 import type { Command } from "commander";
 import ora from "ora";
@@ -134,7 +135,13 @@ export function registerReviewCommand(program: Command): void {
         if (opts.dryRun && opts.quarantineSmokeTest) {
           throw new Error("--dry-run cannot be combined with --quarantine-smoke-test, which rewrites queue rows");
         }
-        const queue = new DurableReviewQueue(opts.queueDb);
+        if (opts.dryRun && !existsSync(opts.queueDb)) {
+          throw new Error(`--dry-run: queue database not found at ${opts.queueDb} (dry-run never creates it)`);
+        }
+        // Dry-run opens the queue read-only: no file creation, migrations or row changes.
+        const queue = opts.dryRun
+          ? DurableReviewQueue.openReadOnly(opts.queueDb)
+          : new DurableReviewQueue(opts.queueDb);
         try {
           // 2a. Quarantine historical failed smoke tests
           if (opts.quarantineSmokeTest) {
@@ -267,7 +274,9 @@ export function registerReviewCommand(program: Command): void {
               console.log(`  Planned to process:     ${willProcessCount} (max-jobs cap: ${opts.maxJobs || "none"})`);
               console.log(`  Configured tier:        ${chalk.cyan(tierName)} [${tierConfig.modelId}]`);
               console.log(`  Output token budget:    ${maxTokens} tokens / job`);
-              console.log(`  Zero LLM calls made. Zero database mutations recorded.\n`);
+              console.log(
+                "  Zero LLM calls made. Queue database opened read-only; no jobs, leases or checkpoints changed.\n",
+              );
               for (const j of queuedJobs.slice(0, 10)) {
                 console.log(`  - [${j.priority_band}] ${j.job_id}: ${j.title.slice(0, 60)}`);
               }

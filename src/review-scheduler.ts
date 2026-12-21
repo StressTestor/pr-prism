@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { computeCredentialFingerprint } from "./decisions/triage-v2.js";
-import { classifyFetchError, classifyHttpError } from "./errors.js";
+import { classifyFetchError, classifyHttpError, sanitizeProviderMessage } from "./errors.js";
 import { DEFAULT_FEATHERLESS_TIERS, type ReviewTier, resolveTierFromModelId } from "./review/model-registry.js";
 import { ReviewValidationError, validateReviewResult } from "./review/validation-error.js";
 import type { ClaimedReviewJob, DurableReviewQueue, ReviewClaimFilter } from "./review-queue.js";
@@ -496,7 +496,8 @@ export async function verifyAccountsIndependently(
           status: res.status ?? (res.ok ? "authenticated" : "error"),
           httpStatus: res.httpStatus,
           errorCode: res.errorCode,
-          errorMessage: res.errorMessage,
+          errorMessage:
+            res.errorMessage === undefined ? undefined : sanitizeProviderMessage(res.errorMessage, [cred.apiKey]),
           latencyMs,
         });
       } else {
@@ -554,7 +555,7 @@ export async function verifyAccountsIndependently(
             status: authStatus,
             httpStatus: resp.status,
             errorCode: classified.errorCode,
-            errorMessage: classified.message,
+            errorMessage: sanitizeProviderMessage(classified.message, [cred.apiKey]),
             latencyMs,
           });
         }
@@ -580,7 +581,7 @@ export async function verifyAccountsIndependently(
         status: authStatus,
         httpStatus: classified.httpStatus,
         errorCode: classified.errorCode,
-        errorMessage: classified.message,
+        errorMessage: sanitizeProviderMessage(classified.message, [cred.apiKey]),
         latencyMs,
       });
     }

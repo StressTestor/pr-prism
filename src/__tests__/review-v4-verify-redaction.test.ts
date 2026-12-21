@@ -1,0 +1,82 @@
+/**
+ * --verify-accounts error text is shown in the terminal and in JSON output, so
+ * provider response bodies must not leak key-shaped strings or run unbounded.
+ *
+ * Key-shaped fixtures are assembled at runtime from fake fragments so no
+ * credential-looking literal sits in the source.
+ */
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { redactKeyShaped } from "../errors.js";
+import { type ReviewAccountProfile, verifyAccountsIndependently } from "../review-scheduler.js";
+
+const fake = (prefix: string, len: number) => prefix + "Q7".repeat(Math.ceil(len / 2)).slice(0, len);
+
+const KEY = fake("fake-account-key-", 16);
+const OPENAI_STYLE = fake(["s", "k"].join("") + "-proj-", 24);
+const GITHUB_STYLE = fake(["g", "h", "p"].join("") + "_", 36);
+const LONG_TOKEN = "a1b2c3d4e5f6".repeat(4);
+
+const profile: ReviewAccountProfile = {
+  accountId: "acct-1",
+  provider: "featherless",
+  model: "m",
+  apiKey: KEY,
+  baseUrl: "http://fake-provider.invalid/v1",
+};
+
+afterEach(() => vi.unstubAllGlobals());
+
+function assertSafe(message: string | undefined) {
+  expect(message).toBeDefined();
+  for (const secret of [KEY, OPENAI_STYLE, GITHUB_STYLE, LONG_TOKEN]) {
+    expect(message).not.toContain(secret);
+  }
+  expect((message as string).length).toBeLessThanOrEqual(300);
+}
+
+describe("verifyAccountsIndependently redacts provider error text", () => {
+  it("HTTP error body", async () => {
+    const body = JSON.stringify({
+      error: `Invalid key ${KEY}. Did you mean ${OPENAI_STYLE}?`,
+      request: { headers: { authorization: `Bearer ${KEY}` }, api_key: "plain-secret-value" },
+      trace: LONG_TOKEN,
+      github: GITHUB_STYLE,
+      padding: "x".repeat(5000),
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(body, { status: 401 })),
+    );
+    const report = await verifyAccountsIndependently([profile]);
+    const msg = report.accounts[0].errorMessage;
+    assertSafe(msg);
+    expect(msg).not.toContain("plain-secret-value");
+    expect(msg).toContain("[REDACTED]");
+  });
+
+  it("thrown network error", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        throw new Error(`connect failed, Authorization: Bearer ${KEY} token=${OPENAI_STYLE} ${"y".repeat(2000)}`);
+      }),
+    );
+    const report = await verifyAccountsIndependently([profile]);
+    assertSafe(report.accounts[0].errorMessage);
+  });
+
+  it("custom probe result", async () => {
+    const report = await verifyAccountsIndependently([profile], async () => ({
+      ok: false,
+      errorMessage: `probe said ${KEY} / ${OPENAI_STYLE} / ${GITHUB_STYLE} ${"z".repeat(1000)}`,
+    }));
+    assertSafe(report.accounts[0].errorMessage);
+  });
+});
+
+describe("redactKeyShaped", () => {
+  it("leaves ordinary error text and model ids alone", () => {
+    const text = "Model Qwen/Qwen3-Coder-30B-A3B-Instruct not available on this plan (402)";
+    expect(redactKeyShaped(text)).toBe(text);
+  });
+});

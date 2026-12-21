@@ -6,7 +6,7 @@
  * embeddings are module mocks, and global fetch is a spy that records calls.
  */
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Command } from "commander";
@@ -304,5 +304,34 @@ describe("--max-jobs / --max-tokens must be positive integers", () => {
     process.exitCode = undefined;
     await run("--queue-db", file, "--max-jobs", "1", "--json");
     expect(fetchSpy).toHaveBeenCalledTimes(2);
+  });
+});
+describe("queue --dry-run leaves the database alone", () => {
+  it("does not create a missing queue database", async () => {
+    const file = join(dir, "nested", "missing.sqlite");
+    await expect(run("--queue-db", file, "--dry-run")).rejects.toThrow(/not found/);
+    expect(existsSync(file)).toBe(false);
+    expect(existsSync(join(dir, "nested"))).toBe(false);
+  });
+
+  it("reads an existing queue without changing the database file", async () => {
+    const file = join(dir, "q.sqlite");
+    seedQueue(file);
+    const before = createHash("sha256").update(readFileSync(file)).digest("hex");
+    await run("--queue-db", file, "--dry-run", "--json");
+    const plan = JSON.parse(logs.join("\n"));
+    expect(plan.totalQueued).toBe(3);
+    expect(createHash("sha256").update(readFileSync(file)).digest("hex")).toBe(before);
+    expect(readdirSync(dir).filter((f) => f.startsWith("q.sqlite") && !/-(wal|shm)$/.test(f))).toEqual(["q.sqlite"]);
+    expectNoProviderCalls();
+  });
+
+  it("does not claim zero database mutations in the text output", async () => {
+    const file = join(dir, "q.sqlite");
+    seedQueue(file);
+    await run("--queue-db", file, "--dry-run");
+    const text = logs.join("\n");
+    expect(text).not.toMatch(/Zero database mutations/);
+    expect(text).toMatch(/read-only/i);
   });
 });
