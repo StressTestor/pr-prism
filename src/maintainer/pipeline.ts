@@ -8,7 +8,7 @@ import {
   validateNotStale,
   verifyCheckpoint,
 } from "./actions.js";
-import { type ActionAuditRecord, appendAuditRecord, generateAuditId } from "./audit.js";
+import { type ActionAuditRecord, appendAuditRecord, ensureAuditWritable, generateAuditId } from "./audit.js";
 import type { MaintainerGitHubTransport, RemoteState } from "./github-transport.js";
 
 export interface PipelineExecuteResult {
@@ -216,7 +216,33 @@ export class MaintainerActionPipeline {
       };
     }
 
-    // 4. Apply write execution
+    // 4. Checkpoint 9 must be satisfiable before any live write: refuse the write
+    // if there is no audit path or it cannot be appended to.
+    const auditProblem = checkAuditWritable(auditPath);
+    if (auditProblem) {
+      const record: ActionAuditRecord = {
+        id: generateAuditId(),
+        timestamp: new Date().toISOString(),
+        repo: prepared.plan.target.repo,
+        number: prepared.plan.target.number,
+        type: prepared.plan.target.type,
+        actionKind: prepared.plan.kind,
+        dryRun: false,
+        checkpointsVerified: verifiedSteps,
+        proposedBody: prepared.plan.proposedBody,
+        result: "blocked",
+        resultDetail: `Live write refused: ${auditProblem}`,
+        observedState: freshState,
+      };
+      return {
+        success: false,
+        dryRun: false,
+        auditRecord: record,
+        error: record.resultDetail,
+      };
+    }
+
+    // 5. Apply write execution
     try {
       await this.dispatchTransportAction(prepared);
     } catch (err: unknown) {
@@ -243,7 +269,7 @@ export class MaintainerActionPipeline {
       };
     }
 
-    // 5. Post-write readback (Checkpoint 8)
+    // 6. Post-write readback (Checkpoint 8)
     let readbackState: RemoteState | undefined;
     try {
       readbackState = await this.transport.getCurrentState(
@@ -255,7 +281,7 @@ export class MaintainerActionPipeline {
       // Best-effort readback
     }
 
-    // 6. Audit append (Checkpoint 9)
+    // 7. Audit append (Checkpoint 9)
     const record: ActionAuditRecord = {
       id: generateAuditId(),
       timestamp: new Date().toISOString(),
@@ -312,4 +338,17 @@ export class MaintainerActionPipeline {
         throw new Error(`Unsupported action kind: ${(prepared.plan as { kind: string }).kind}`);
     }
   }
+}
+
+function checkAuditWritable(auditPath: string | undefined): string | undefined {
+  if (!auditPath) {
+    return "no audit path is configured, so the audit record (checkpoint 9) cannot be appended";
+  }
+  try {
+    ensureAuditWritable(auditPath);
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : String(err);
+    return `audit path is not writable: ${message}`;
+  }
+  return undefined;
 }

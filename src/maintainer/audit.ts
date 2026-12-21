@@ -47,6 +47,18 @@ export function appendAuditRecord(auditPath: string, record: ActionAuditRecord):
 }
 
 /**
+ * Confirm the audit file can be appended to, creating its directory and file if
+ * needed. Throws if the path is not writable. Appends no content.
+ */
+export function ensureAuditWritable(auditPath: string): void {
+  const dir = path.dirname(auditPath);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  fs.appendFileSync(auditPath, "", "utf8");
+}
+
+/**
  * Read all audit records from JSON Lines audit file.
  * Returns empty array if file does not exist.
  */

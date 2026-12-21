@@ -235,6 +235,36 @@ describe("maintainer write gate", () => {
     });
   });
 
+  describe("audit record is guaranteed before a live write", () => {
+    it("refuses a live write when no audit path is configured", async () => {
+      const transport = liveTransport();
+      const pipeline = new MaintainerActionPipeline(transport);
+
+      const result = await pipeline.execute(prepareVerified("close_item", "apply"));
+
+      expect(writeCalls(transport)).toEqual([]);
+      expect(result.success).toBe(false);
+      expect(result.auditRecord.result).toBe("blocked");
+      expect(result.error).toMatch(/audit/i);
+    });
+
+    it("refuses a live write when the audit path cannot be written", async () => {
+      const transport = liveTransport();
+      // A directory at the audit path makes appending fail.
+      const unwritable = path.join(tmpDir, "audit-dir");
+      fs.mkdirSync(unwritable);
+      const pipeline = new MaintainerActionPipeline(transport, { auditPath: unwritable });
+
+      const outcome = await pipeline.execute(prepareVerified("close_item", "apply")).catch((err: unknown) => err);
+
+      expect(writeCalls(transport)).toEqual([]);
+      expect(outcome).not.toBeInstanceOf(Error);
+      const result = outcome as Awaited<ReturnType<MaintainerActionPipeline["execute"]>>;
+      expect(result.success).toBe(false);
+      expect(result.error).toMatch(/audit/i);
+    });
+  });
+
   describe("missing requested mode resolves to dry-run", () => {
     it("a JSON round trip of a dry-run action does not unlock apply when checkpoints are verified", () => {
       const prepared = prepareAction(planFor("post_comment"), { mode: "dry-run" });
