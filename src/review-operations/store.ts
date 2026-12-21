@@ -432,9 +432,15 @@ export class OperationsStore {
         (j.state === "partial" && (RESUMABLE_PARTIAL_REASONS as readonly string[]).includes(j.reason ?? "")),
     );
     // Mirrors checkpoint(): completed batches count for every version of the item with the same head/base.
+    const revisions = new Map<string, string>();
     const contentKey = (j: Job, batchHash: string) => {
-      const e: Evidence = JSON.parse(j.evidence);
-      return JSON.stringify([j.number, e.head ?? null, e.base ?? null, batchHash]);
+      let revision = revisions.get(j.id);
+      if (revision === undefined) {
+        const e: Evidence = JSON.parse(j.evidence);
+        revision = JSON.stringify([j.number, e.head ?? null, e.base ?? null]);
+        revisions.set(j.id, revision);
+      }
+      return `${revision}\u0000${batchHash}`;
     };
     const jobById = new Map(jobs.map((j) => [j.id, j]));
     const reviewed = new Set(
