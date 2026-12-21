@@ -1,6 +1,7 @@
 import type { Octokit } from "@octokit/rest";
 import type { WriteGate } from "../write-gate.js";
 import type { RateLimiter } from "./rate-limit.js";
+import type { RetryInfo } from "./retry.js";
 
 export interface FetchOptions {
   since?: string;
@@ -17,7 +18,7 @@ export interface GitHubContext {
   readonly repo: string;
   readonly octokit: Octokit;
   readonly rateLimiter: RateLimiter;
-  withBackoff<T>(fn: (attempt: number) => Promise<T>): Promise<T>;
+  withBackoff<T>(fn: (attempt: number, retry: RetryInfo) => Promise<T>): Promise<T>;
 }
 
 export interface GitHubWriteContext extends GitHubContext {

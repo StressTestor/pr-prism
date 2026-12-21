@@ -18,7 +18,7 @@ import {
   getPR,
   removeLabel,
 } from "./rest/index.js";
-import { withRetryBackoff } from "./retry.js";
+import { type RetryInfo, withRetryBackoff } from "./retry.js";
 import type { CIStatus, FetchOptions, GitHubContext, GitHubWriteContext } from "./types.js";
 
 export class GitHubClient {
@@ -78,7 +78,7 @@ export class GitHubClient {
     };
   }
 
-  async withBackoff<T>(fn: (attempt: number) => Promise<T>): Promise<T> {
+  async withBackoff<T>(fn: (attempt: number, retry: RetryInfo) => Promise<T>): Promise<T> {
     return withRetryBackoff(fn, () => this.rateLimiter.get(), this.sleepFn);
   }
 

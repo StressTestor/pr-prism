@@ -1,14 +1,23 @@
 import { ProviderError } from "../errors.js";
 import type { RateLimitInfo } from "../types.js";
 
+/** Why the current call is a retry. Only "transient" retries indicate a request that was too heavy. */
+export type RetryReason = "transient" | "rate-limit";
+
+export interface RetryInfo {
+  /** Reason the previous attempt failed; undefined on the first attempt. */
+  reason?: RetryReason;
+}
+
 export async function withRetryBackoff<T>(
-  fn: (attempt: number) => Promise<T>,
+  fn: (attempt: number, retry: RetryInfo) => Promise<T>,
   getRateLimit?: () => RateLimitInfo,
   sleepFn: (ms: number) => Promise<void> = (ms) => new Promise((r) => setTimeout(r, ms)),
 ): Promise<T> {
+  let reason: RetryReason | undefined;
   for (let attempt = 0; attempt < 5; attempt++) {
     try {
-      const result = await fn(attempt);
+      const result = await fn(attempt, { reason });
       if (result === undefined || result === null) {
         throw new Error("API returned empty response");
       }
@@ -29,6 +38,7 @@ export async function withRetryBackoff<T>(
         const waitMs = retryAfter * 1000;
         console.warn(`Rate limited (429). Waiting ${retryAfter}s...`);
         await sleepFn(waitMs);
+        reason = "rate-limit";
         continue;
       }
       // 403 with rate limit exhausted — wait for reset
@@ -37,6 +47,7 @@ export async function withRetryBackoff<T>(
         const waitMs = Math.max(0, rl.resetAt.getTime() - Date.now()) + 1000;
         console.warn(`Rate limited. Waiting ${Math.ceil(waitMs / 1000)}s until reset...`);
         await sleepFn(waitMs);
+        reason = "rate-limit";
         continue;
       }
       // 403 permission error (not rate limit) — fail with actionable message
@@ -72,6 +83,7 @@ export async function withRetryBackoff<T>(
         const delay = (attempt + 1) * 5000;
         console.warn(`Transient error (${errStatus || errMsg.slice(0, 40)}). Retrying in ${delay / 1000}s...`);
         await sleepFn(delay);
+        reason = "transient";
         continue;
       }
       throw err;

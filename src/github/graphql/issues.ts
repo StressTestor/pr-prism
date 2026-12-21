@@ -21,9 +21,9 @@ export async function fetchIssuesGraphQL(context: GitHubContext, opts: FetchOpti
     const remaining = maxItems - items.length;
     let queryPageSize = Math.min(pageSize.current, remaining);
 
-    const result: any = await context.withBackoff(async (attempt = 0) => {
-      // A retried request halves the page size to relieve GitHub backend complexity
-      if (attempt > 0 && queryPageSize > MIN_GRAPHQL_PAGE_SIZE) {
+    const result: any = await context.withBackoff(async (_attempt, retry) => {
+      // A request retried after a transient (502/504, timeout) failure halves the page size; rate-limit waits keep it
+      if (retry?.reason === "transient" && queryPageSize > MIN_GRAPHQL_PAGE_SIZE) {
         queryPageSize = pageSize.shrinkFrom(queryPageSize);
         console.warn(
           `Adaptive GraphQL retry: reduced page size to ${queryPageSize} for issues in ${context.owner}/${context.repo}`,
