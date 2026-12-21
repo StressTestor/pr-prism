@@ -4,7 +4,7 @@ import { computeCredentialFingerprint } from "./decisions/triage-v2.js";
 import { classifyFetchError, classifyHttpError } from "./errors.js";
 import { DEFAULT_FEATHERLESS_TIERS, type ReviewTier, resolveTierFromModelId } from "./review/model-registry.js";
 import { ReviewValidationError, validateReviewResult } from "./review/validation-error.js";
-import type { ClaimedReviewJob, DurableReviewQueue } from "./review-queue.js";
+import type { ClaimedReviewJob, DurableReviewQueue, ReviewClaimFilter } from "./review-queue.js";
 
 export { ReviewValidationError, validateReviewResult };
 
@@ -76,7 +76,7 @@ export interface ReviewSchedulerOptions {
   maxActiveJobs?: number;
   /** Job filter: only process jobs matching this item type */
   filterItemType?: "pr" | "issue";
-  /** Job filter: only process items where payload.isOpen === true */
+  /** Job filter: only process items where payload.isOpen === true (applied at claim time) */
   filterOpenOnly?: boolean;
   workerFn?: (
     job: ClaimedReviewJob,
@@ -615,8 +615,7 @@ export class MultiProviderReviewScheduler {
   private pollIntervalMs: number;
   private drainWhenEmpty: boolean;
   public maxJobs?: number;
-  private filterItemType?: "pr" | "issue";
-  private filterOpenOnly?: boolean;
+  private claimFilter: ReviewClaimFilter;
   private maxActiveJobs?: number;
   private workerFn?: (
     job: ClaimedReviewJob,
@@ -660,8 +659,7 @@ export class MultiProviderReviewScheduler {
     this.drainWhenEmpty = options.drainWhenEmpty ?? true;
     this.workerFn = options.workerFn;
     this.maxJobs = options.maxJobs;
-    this.filterItemType = options.filterItemType;
-    this.filterOpenOnly = options.filterOpenOnly;
+    this.claimFilter = { itemType: options.filterItemType, openOnly: options.filterOpenOnly === true };
     this.maxActiveJobs = options.maxActiveJobs;
 
     for (const p of this.profiles) {
@@ -885,56 +883,19 @@ export class MultiProviderReviewScheduler {
       }
 
       // 2. Claim next job
-      const claimed = this.queue.claimNextJobForAccount(accountId, this.leaseDurationMs, Date.now());
+      const claimed = this.queue.claimNextJobForAccount(accountId, this.leaseDurationMs, Date.now(), this.claimFilter);
 
       if (!claimed) {
         if (this.drainWhenEmpty) {
+          // Count only jobs this run could claim; queued jobs excluded by a filter
+          // would otherwise keep the loop polling forever.
           const anyInFlight = Array.from(this.inFlightByAccount.values()).some((c) => c > 0);
-          const stats = this.queue.getQueueStats();
-          if (stats.queued === 0 && !anyInFlight) {
+          if (this.queue.countClaimableJobs(this.claimFilter) === 0 && !anyInFlight) {
             break;
           }
         }
         await this.sleep(this.pollIntervalMs, signal);
         continue;
-      }
-
-      // 2b. Apply scheduler-level job filters if specified
-      if (this.filterItemType && claimed.itemType !== this.filterItemType) {
-        this.queue.releaseJobOnFailure({
-          jobId: claimed.jobId,
-          accountId,
-          leaseId: claimed.leaseId,
-          provider: profile.provider,
-          model: profile.model,
-          keyFingerprint: cred.keyFingerprint,
-          failureKind: "transient_error",
-          errorMessage: `Filtered out: itemType ${claimed.itemType} does not match filter ${this.filterItemType}`,
-        });
-        await this.sleep(this.pollIntervalMs, signal);
-        continue;
-      }
-
-      if (this.filterOpenOnly && claimed.payload) {
-        try {
-          const parsedPayload = typeof claimed.payload === "string" ? JSON.parse(claimed.payload) : claimed.payload;
-          if (parsedPayload.isOpen === false) {
-            this.queue.releaseJobOnFailure({
-              jobId: claimed.jobId,
-              accountId,
-              leaseId: claimed.leaseId,
-              provider: profile.provider,
-              model: profile.model,
-              keyFingerprint: cred.keyFingerprint,
-              failureKind: "transient_error",
-              errorMessage: "Filtered out: item is closed",
-            });
-            await this.sleep(this.pollIntervalMs, signal);
-            continue;
-          }
-        } catch {
-          // ignore payload parse error
-        }
       }
 
       // 3. Concurrency check: enforce concurrency limits

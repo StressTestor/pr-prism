@@ -30,6 +30,30 @@ export interface EnqueueReviewJobInput {
   jobId?: string;
 }
 
+/** Claim-time job filter used by --prs-only / --issues-only / --open-only. */
+export interface ReviewClaimFilter {
+  itemType?: ReviewItemType;
+  /** Only jobs whose payload JSON has isOpen === true. */
+  openOnly?: boolean;
+}
+
+/**
+ * SQL predicate for a claim filter. Non-JSON payloads never match --open-only;
+ * json_valid guards json_type, which raises on malformed JSON.
+ */
+function claimFilterSql(filter: ReviewClaimFilter | undefined): { sql: string; params: unknown[] } {
+  const clauses: string[] = [];
+  const params: unknown[] = [];
+  if (filter?.itemType) {
+    clauses.push("item_type = ?");
+    params.push(filter.itemType);
+  }
+  if (filter?.openOnly) {
+    clauses.push("(CASE WHEN json_valid(payload_json) THEN json_type(payload_json, '$.isOpen') END) = 'true'");
+  }
+  return { sql: clauses.map((c) => ` AND ${c}`).join(""), params };
+}
+
 export interface ClaimedReviewJob {
   jobId: string;
   repo: string;
@@ -492,6 +516,7 @@ export class DurableReviewQueue {
     accountId: string,
     leaseDurationMs: number = 60_000,
     nowMs: number = Date.now(),
+    filter?: ReviewClaimFilter,
   ): ClaimedReviewJob | null {
     return this.runImmediate(() => {
       // Clean expired leases first
@@ -506,14 +531,16 @@ export class DurableReviewQueue {
         return null;
       }
 
-      // Fetch candidates ordered by priority_score DESC, item_number ASC
+      // Fetch candidates ordered by priority_score DESC, item_number ASC. Filters are
+      // applied here so non-matching jobs are never claimed or charged an attempt.
+      const where = claimFilterSql(filter);
       const candidates = this.db
         .prepare(`
           SELECT * FROM review_jobs
-          WHERE status = 'queued' AND attempts < max_attempts
+          WHERE status = 'queued' AND attempts < max_attempts${where.sql}
           ORDER BY priority_score DESC, item_number ASC
         `)
-        .all() as ReviewJobRecord[];
+        .all(...where.params) as ReviewJobRecord[];
 
       for (const candidate of candidates) {
         const checkpointKey = `${candidate.repo}:${candidate.item_type}:${candidate.item_number}:${candidate.input_fingerprint}:${candidate.prompt_schema_version}`;
@@ -592,6 +619,19 @@ export class DurableReviewQueue {
 
       return null;
     });
+  }
+
+  /**
+   * Number of queued jobs a worker using this filter could still claim.
+   */
+  public countClaimableJobs(filter?: ReviewClaimFilter): number {
+    const where = claimFilterSql(filter);
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) as count FROM review_jobs WHERE status = 'queued' AND attempts < max_attempts${where.sql}`,
+      )
+      .get(...where.params) as { count: number };
+    return row.count;
   }
 
   /**
