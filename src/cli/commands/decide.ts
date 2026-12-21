@@ -34,6 +34,14 @@ export function storedBodyTruncation(item: PRItem & { metadata?: Record<string, 
   return { inputTruncatedUpstream: (item.body ?? "").length >= STORED_BODY_SNIPPET_MAX_CHARS };
 }
 
+/**
+ * Model name stored for `--mock` rows. The model is part of the decision store
+ * key, so a mock run must never share a key with (and overwrite) a paid decision.
+ */
+export function mockModelName(model: string): string {
+  return model.startsWith("mock-") ? model : `mock-${model}`;
+}
+
 export function registerDecideCommand(program: Command): void {
   const decide = program
     .command("decide")
@@ -53,6 +61,7 @@ export function registerDecideCommand(program: Command): void {
     .option("--db <path>", "Path to primary prism SQLite database")
     .option("--json", "Output results as JSON")
     .action(async (numberArg: string | undefined, opts) => {
+      const evalModel: string = opts.mock ? mockModelName(opts.model) : opts.model;
       const dbPath = getDatabasePath(opts.db);
       if (!existsSync(dbPath)) {
         console.log(chalk.yellow("Database not initialized. Run 'prism init' or 'prism scan' first."));
@@ -88,7 +97,7 @@ export function registerDecideCommand(program: Command): void {
           }
           targetItems = [found];
         } else if (opts.all) {
-          const existingDecisions = jevStore.getAllDecisions(ctx.repoFull);
+          const existingDecisions = jevStore.getAllDecisions(ctx.repoFull, evalModel);
           const decidedNumbers = new Set(existingDecisions.map((d) => d.item.number));
           targetItems = allItems.filter((i) => !decidedNumbers.has(i.number));
         } else {
@@ -139,8 +148,8 @@ export function registerDecideCommand(program: Command): void {
 
         // Provider initialization
         const provider = opts.mock
-          ? createDecisionProvider({ provider: "mock", model: opts.model })
-          : createDecisionProvider({ enabled: jevEnabled, provider: "jev", model: opts.model });
+          ? createDecisionProvider({ provider: "mock", model: evalModel })
+          : createDecisionProvider({ enabled: jevEnabled, provider: "jev", model: evalModel });
 
         const spinner = ora(
           `Evaluating ${itemsToProcess.length} item(s) with Jev (${opts.mock ? "mock" : opts.model})...`,
@@ -150,7 +159,7 @@ export function registerDecideCommand(program: Command): void {
         for (const item of itemsToProcess) {
           try {
             const record = await evaluateJevFirstItem(item, provider, {
-              model: opts.model,
+              model: evalModel,
               ...storedBodyTruncation(item),
             });
             jevStore.upsertDecision(record);
@@ -192,6 +201,7 @@ export function registerDecideCommand(program: Command): void {
     .command("show <number>")
     .description("Inspect stored Jev decision details for an item")
     .option("-r, --repo <owner/repo>", "Repository")
+    .option("--mock", "Read the decision stored by evaluate --mock")
     .option("--type <pr|issue>", "Item type", "pr")
     .option("--decisions-db <path>", "Path to Jev decisions SQLite database")
     .option("--json", "Output JSON to stdout")
@@ -206,7 +216,8 @@ export function registerDecideCommand(program: Command): void {
 
       const jevStore = new JevDecisionStore(decisionsDbPath);
       try {
-        const decision = jevStore.getDecision(repo, opts.type as "pr" | "issue", num);
+        const model = opts.mock ? mockModelName(DEFAULT_JEV_MODEL) : DEFAULT_JEV_MODEL;
+        const decision = jevStore.getDecision(repo, opts.type as "pr" | "issue", num, model);
         if (!decision) {
           console.log(chalk.yellow(`No decision recorded for ${opts.type} #${num} in ${decisionsDbPath}`));
           return;
@@ -247,6 +258,7 @@ export function registerDecideCommand(program: Command): void {
     .command("status")
     .description("Show summary metrics of evaluated Jev decisions in database")
     .option("-r, --repo <owner/repo>", "Repository")
+    .option("--mock", "Summarize decisions stored by evaluate --mock")
     .option("--decisions-db <path>", "Path to Jev decisions SQLite database")
     .option("--json", "Output JSON to stdout")
     .action(async (opts) => {
@@ -259,7 +271,10 @@ export function registerDecideCommand(program: Command): void {
 
       const jevStore = new JevDecisionStore(decisionsDbPath);
       try {
-        const decisions = jevStore.getAllDecisions(repo);
+        const decisions = jevStore.getAllDecisions(
+          repo,
+          opts.mock ? mockModelName(DEFAULT_JEV_MODEL) : DEFAULT_JEV_MODEL,
+        );
 
         const categoryCounts: Record<string, number> = {};
         const priorityCounts: Record<string, number> = {};

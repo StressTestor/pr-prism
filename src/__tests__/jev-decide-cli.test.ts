@@ -34,6 +34,9 @@ import { STORED_BODY_SNIPPET_MAX_CHARS } from "../store.js";
 import type { PRItem } from "../types.js";
 import { createJevCliFixture, type JevCliFixture, runInFixture } from "./jev-cli-fixture.js";
 
+/** `decide evaluate --mock` stores rows under this model so they never share a key with paid rows. */
+const MOCK_MODEL = "mock-jev-1.14.0";
+
 function program(): Command {
   const p = new Command();
   p.exitOverride();
@@ -199,7 +202,7 @@ describe("prism decide evaluate: activation gate", () => {
     expect(jevCalls).toHaveLength(0);
     const store = new JevDecisionStore(fixture.decisionsDbPath);
     try {
-      expect(store.getAllDecisions("fixture-owner/fixture-repo")).toHaveLength(1);
+      expect(store.getAllDecisions("fixture-owner/fixture-repo", MOCK_MODEL)).toHaveLength(1);
     } finally {
       store.close();
     }
@@ -283,7 +286,7 @@ describe("Jev input truncation is reported truthfully", () => {
 
     const store = new JevDecisionStore(fixture.decisionsDbPath);
     try {
-      const [decision] = store.getAllDecisions("fixture-owner/fixture-repo");
+      const [decision] = store.getAllDecisions("fixture-owner/fixture-repo", MOCK_MODEL);
       expect(decision.item.fullBodyLength).toBe(3000);
       expect(decision.item.effectiveBodyLength).toBe(STORED_BODY_SNIPPET_MAX_CHARS);
       expect(decision.item.isInputTruncated).toBe(true);
@@ -312,7 +315,7 @@ describe("Jev input truncation is reported truthfully", () => {
 
     const store = new JevDecisionStore(fixture.decisionsDbPath);
     try {
-      const [decision] = store.getAllDecisions("fixture-owner/fixture-repo");
+      const [decision] = store.getAllDecisions("fixture-owner/fixture-repo", MOCK_MODEL);
       expect(decision.item.isInputTruncated).toBe(true);
     } finally {
       store.close();
@@ -339,7 +342,7 @@ describe("Jev input truncation is reported truthfully", () => {
 
     const store = new JevDecisionStore(fixture.decisionsDbPath);
     try {
-      const [decision] = store.getAllDecisions("fixture-owner/fixture-repo");
+      const [decision] = store.getAllDecisions("fixture-owner/fixture-repo", MOCK_MODEL);
       expect(decision.item.isInputTruncated).toBe(false);
     } finally {
       store.close();
@@ -364,20 +367,23 @@ describe("decide show/status resolve the repository instead of assuming one", ()
     fixture?.cleanup();
   });
 
+  // Seeds through the (faked) Jev provider so the row is stored under the default model.
   async function seedMockDecision(f: JevCliFixture, number: number): Promise<void> {
-    await runInFixture(f, () =>
-      program().parseAsync([
-        "node",
-        "prism",
-        "decide",
-        "evaluate",
-        String(number),
-        "--mock",
-        "--db",
-        f.dbPath,
-        "--decisions-db",
-        f.decisionsDbPath,
-      ]),
+    await runInFixture(
+      f,
+      () =>
+        program().parseAsync([
+          "node",
+          "prism",
+          "decide",
+          "evaluate",
+          String(number),
+          "--db",
+          f.dbPath,
+          "--decisions-db",
+          f.decisionsDbPath,
+        ]),
+      { TYPESAFE_API_KEY: "dummy-key", DECISION_ENABLED: "true" },
     );
     logged.length = 0;
   }
@@ -493,19 +499,21 @@ describe("pipeline status counts decisions for the configured repo", () => {
 
   it("reports the decision stored under prism.config.yaml's repo without --repo", async () => {
     fixture = createJevCliFixture({ items: [{ number: 31 }] });
-    await runInFixture(fixture, () =>
-      program().parseAsync([
-        "node",
-        "prism",
-        "decide",
-        "evaluate",
-        "31",
-        "--mock",
-        "--db",
-        fixture.dbPath,
-        "--decisions-db",
-        fixture.decisionsDbPath,
-      ]),
+    await runInFixture(
+      fixture,
+      () =>
+        program().parseAsync([
+          "node",
+          "prism",
+          "decide",
+          "evaluate",
+          "31",
+          "--db",
+          fixture.dbPath,
+          "--decisions-db",
+          fixture.decisionsDbPath,
+        ]),
+      { TYPESAFE_API_KEY: "dummy-key", DECISION_ENABLED: "true" },
     );
     logged.length = 0;
 
@@ -530,5 +538,96 @@ describe("pipeline status counts decisions for the configured repo", () => {
 
     const status = JSON.parse(logged.join("\n"));
     expect(status.databases.decisionsDb.decisions).toBe(1);
+  });
+});
+
+describe("prism decide evaluate --mock: offline rows stay distinct from paid rows", () => {
+  let fixture: JevCliFixture;
+  let logSpy: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(() => {
+    jevCalls.length = 0;
+    logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    logSpy.mockRestore();
+    fixture?.cleanup();
+  });
+
+  function evaluate(extra: string[], env?: Record<string, string>) {
+    return runInFixture(
+      fixture,
+      () =>
+        program().parseAsync([
+          "node",
+          "prism",
+          "decide",
+          "evaluate",
+          "1",
+          "--db",
+          fixture.dbPath,
+          "--decisions-db",
+          fixture.decisionsDbPath,
+          ...extra,
+        ]),
+      env,
+    );
+  }
+
+  it("stores a mock decision under a mock model name", async () => {
+    fixture = createJevCliFixture({ items: [{ number: 1 }] });
+    await evaluate(["--mock"]);
+
+    const store = new JevDecisionStore(fixture.decisionsDbPath);
+    const [decision] = store.getAllDecisions("fixture-owner/fixture-repo", MOCK_MODEL);
+    store.close();
+    expect(decision.provenance.provider).toBe("mock");
+    expect(decision.provenance.model).toBe(MOCK_MODEL);
+  });
+
+  it("status counts mock rows only when asked with --mock", async () => {
+    fixture = createJevCliFixture({ items: [{ number: 1 }] });
+    await evaluate(["--mock"]);
+    const logged: string[] = [];
+    logSpy.mockImplementation((...args: unknown[]) => {
+      logged.push(args.map(String).join(" "));
+    });
+    const status = async (extra: string[]) => {
+      logged.length = 0;
+      await runInFixture(fixture, () =>
+        program().parseAsync([
+          "node",
+          "prism",
+          "decide",
+          "status",
+          "--json",
+          "--decisions-db",
+          fixture.decisionsDbPath,
+          ...extra,
+        ]),
+      );
+      return JSON.parse(logged.join("\n")).totalDecisions;
+    };
+    expect(await status([])).toBe(0);
+    expect(await status(["--mock"])).toBe(1);
+  });
+
+  it("a mock run does not overwrite a paid decision for the same item", async () => {
+    fixture = createJevCliFixture({
+      configYaml: "repo: fixture-owner/fixture-repo\ndecisions:\n  enabled: true\n",
+      items: [{ number: 1 }],
+    });
+    await evaluate([], { TYPESAFE_API_KEY: "dummy-key" });
+    expect(jevCalls).toHaveLength(1);
+    await evaluate(["--mock"]);
+
+    const store = new JevDecisionStore(fixture.decisionsDbPath);
+    const decisions = [
+      ...store.getAllDecisions("fixture-owner/fixture-repo"),
+      ...store.getAllDecisions("fixture-owner/fixture-repo", MOCK_MODEL),
+    ];
+    store.close();
+    expect(decisions.map((d) => d.provenance.model).sort()).toEqual(["jev-1.14.0", "mock-jev-1.14.0"]);
   });
 });
