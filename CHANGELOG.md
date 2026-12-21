@@ -65,10 +65,6 @@ implement, and `--max-jobs` / `--max-tokens` / `--max-items` must be positive in
 - v5 treats every github 403 as a cooldown and stops claiming for the run. that is right for a
   rate limit or a token-wide permission problem, but an item whose sources alone return 403 stops
   each run until the token can read it
-- v5 jobs marked `failed` by a transient error before this release stay failed; nothing can tell
-  them apart from real failures. reset the operations database to retry them
-- v4 queues seeded before this release have no `isOpen`, so `--open-only` matches none of their
-  jobs (the cli warns)
 
 ## [4.0.0] - 2026-07-30
 
