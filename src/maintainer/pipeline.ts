@@ -329,11 +329,23 @@ export class MaintainerActionPipeline {
       case "close_item":
         await this.transport.closeItem(repo, number, type);
         break;
-      case "apply_label":
+      case "apply_label": {
+        // Labels are applied one call at a time, so a failure part way through
+        // leaves earlier labels on the item. Name them so the audit record shows it.
+        const applied: string[] = [];
         for (const label of prepared.plan.proposedLabels ?? []) {
-          await this.transport.applyLabel(repo, number, label);
+          try {
+            await this.transport.applyLabel(repo, number, label);
+          } catch (err: unknown) {
+            const message = err instanceof Error ? err.message : String(err);
+            const detail =
+              applied.length > 0 ? `${message} (labels applied before the failure: ${applied.join(", ")})` : message;
+            throw new Error(detail, { cause: err });
+          }
+          applied.push(label);
         }
         break;
+      }
       default:
         throw new Error(`Unsupported action kind: ${(prepared.plan as { kind: string }).kind}`);
     }

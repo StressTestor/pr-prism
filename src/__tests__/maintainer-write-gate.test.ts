@@ -11,7 +11,7 @@ import {
   verifyCheckpoint,
 } from "../maintainer/actions.js";
 import { readAuditLog } from "../maintainer/audit.js";
-import { OctokitMaintainerTransport } from "../maintainer/github-transport.js";
+import { type LabelResult, OctokitMaintainerTransport } from "../maintainer/github-transport.js";
 import { MockMaintainerTransport } from "../maintainer/mock-transport.js";
 import { MaintainerActionPipeline } from "../maintainer/pipeline.js";
 import { createWriteGate, type WriteMode } from "../write-gate.js";
@@ -262,6 +262,35 @@ describe("maintainer write gate", () => {
       const result = outcome as Awaited<ReturnType<MaintainerActionPipeline["execute"]>>;
       expect(result.success).toBe(false);
       expect(result.error).toMatch(/audit/i);
+    });
+  });
+
+  describe("apply_label partial failure", () => {
+    class FailingLabelTransport extends MockMaintainerTransport {
+      override async applyLabel(repo: string, number: number, label: string): Promise<LabelResult> {
+        if (label === "triage") {
+          throw new Error("label API failed");
+        }
+        return super.applyLabel(repo, number, label);
+      }
+    }
+
+    it("records labels applied before the failure in the audit record", async () => {
+      const transport = new FailingLabelTransport({
+        isDryRun: false,
+        mockState: { number: NUMBER, state: "open", updatedAt: UPDATED_AT },
+      });
+      const pipeline = new MaintainerActionPipeline(transport, { auditPath });
+
+      const result = await pipeline.execute(prepareVerified("apply_label", "apply"));
+
+      expect(writeCalls(transport).map((c) => c.args[2])).toEqual(["needs-info"]);
+      expect(result.success).toBe(false);
+      const log = readAuditLog(auditPath);
+      expect(log).toHaveLength(1);
+      expect(log[0].result).toBe("error");
+      expect(log[0].resultDetail).toContain("label API failed");
+      expect(log[0].resultDetail).toContain("needs-info");
     });
   });
 
