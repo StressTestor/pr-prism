@@ -296,6 +296,10 @@ export function registerHousekeepingCommand(program: Command): void {
     .option("--decisions-db <path>", "Path to Jev decisions SQLite database")
     .option("--queue-db <path>", "Path to durable review queue SQLite database")
     .option("--seed-queue", "Seed review queue with LIGHT, INTERMEDIATE, and COMPLEX review jobs")
+    .option(
+      "--jev-routing",
+      "Opt in: let stored Jev decisions set review groups, priority bands, and queue seeding (advisory-only by default)",
+    )
     .option("--json", "Output JSON to stdout")
     .action(async (opts) => {
       const dbPath = getDatabasePath(opts.db);
@@ -311,6 +315,8 @@ export function registerHousekeepingCommand(program: Command): void {
 
       try {
         jevStore = openDecisionStore(decisionsDbPath);
+        // Jev is advisory: plan groups, bands, and queue seeding read it only with --jev-routing.
+        const routingStore = opts.jevRouting ? jevStore : undefined;
         const items = ctx.store.getAllItems(ctx.repoFull) as unknown as PRItem[];
         if (items.length === 0) {
           console.log(chalk.yellow("No items found. Run 'prism scan' first."));
@@ -366,7 +372,7 @@ export function registerHousekeepingCommand(program: Command): void {
 
         // 2. Build TriagePlanInputEntry list
         const planInputEntries: TriagePlanInputEntry[] = items.map((item) => {
-          const decision = jevStore?.getDecision(ctx.repoFull, (item.type as "pr" | "issue") || "pr", item.number);
+          const decision = routingStore?.getDecision(ctx.repoFull, (item.type as "pr" | "issue") || "pr", item.number);
           const isVerifiedClosure = verifiedClosureItems.has(item.number);
           const closureNote = verifiedClosureItems.get(item.number);
 
@@ -495,6 +501,13 @@ export function registerHousekeepingCommand(program: Command): void {
               seededCount++;
             }
             console.log(chalk.green(`✓ Seeded ${seededCount} review job(s) into queue: ${queueDbPath}`));
+            if (seededCount === 0 && !opts.jevRouting) {
+              console.log(
+                chalk.yellow(
+                  "No review jobs seeded: review groups are assigned only from Jev routing. Pass --jev-routing to use stored Jev decisions.",
+                ),
+              );
+            }
           } finally {
             queue.close();
           }
@@ -541,6 +554,10 @@ export function registerHousekeepingCommand(program: Command): void {
     .option("--decisions-db <path>", "Path to Jev decisions SQLite database")
     .option("--queue-db <path>", "Path to durable review queue SQLite database")
     .option("--seed-queue", "Seed review queue with review jobs")
+    .option(
+      "--jev-routing",
+      "Opt in: let stored Jev decisions set review groups, priority bands, and queue seeding (advisory-only by default)",
+    )
     .option("-o, --out-dir <dir>", "Directory to store report artifacts", "reports")
     .action(async (opts) => {
       const outDir = opts.outDir || "reports";
@@ -567,6 +584,8 @@ export function registerHousekeepingCommand(program: Command): void {
 
       try {
         jevStore = openDecisionStore(decisionsDbPath);
+        // Jev is advisory: plan groups, bands, and queue seeding read it only with --jev-routing.
+        const routingStore = opts.jevRouting ? jevStore : undefined;
         const items = ctx.store.getAllItems(ctx.repoFull) as unknown as PRItem[];
         if (items.length === 0) {
           console.log(chalk.yellow("No items found. Run 'prism scan' first."));
@@ -626,7 +645,7 @@ export function registerHousekeepingCommand(program: Command): void {
 
         // Step 3: Priority Calibration
         const calibratedItems = items.map((item) => {
-          const decision = jevStore?.getDecision(ctx.repoFull, (item.type as "pr" | "issue") || "pr", item.number);
+          const decision = routingStore?.getDecision(ctx.repoFull, (item.type as "pr" | "issue") || "pr", item.number);
           const originalBand =
             decision?.derived?.priorityTier || (decision as any)?.priority_tier || "P3_ROUTINE_LOCAL";
           const originalReasons = decision?.routing?.escalationReasons || [];
@@ -644,7 +663,7 @@ export function registerHousekeepingCommand(program: Command): void {
 
         // Step 4: Triage Plan
         const planInputEntries: TriagePlanInputEntry[] = items.map((item) => {
-          const decision = jevStore?.getDecision(ctx.repoFull, (item.type as "pr" | "issue") || "pr", item.number);
+          const decision = routingStore?.getDecision(ctx.repoFull, (item.type as "pr" | "issue") || "pr", item.number);
           const isVerifiedClosure = verifiedClosureItems.has(item.number);
           const closureNote = verifiedClosureItems.get(item.number);
 
@@ -770,6 +789,13 @@ export function registerHousekeepingCommand(program: Command): void {
               seededCount++;
             }
             console.log(chalk.green(`✓ Seeded ${seededCount} review job(s) into queue: ${queueDbPath}`));
+            if (seededCount === 0 && !opts.jevRouting) {
+              console.log(
+                chalk.yellow(
+                  "No review jobs seeded: review groups are assigned only from Jev routing. Pass --jev-routing to use stored Jev decisions.",
+                ),
+              );
+            }
           } finally {
             queue.close();
           }

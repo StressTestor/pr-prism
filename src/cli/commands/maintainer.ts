@@ -54,7 +54,11 @@ export function registerMaintainerCommand(program: Command): void {
     .option("--duplicates-only", "Filter: duplicate candidates only")
     .option("--needs-info", "Filter: items needing information")
     .option("--reviewed", "Filter: already reviewed items")
-    .option("--sort <field>", "Sort field: urgency|number|updatedAt|score", "urgency")
+    .option(
+      "--sort <field>",
+      "Sort field: number|updatedAt|score|urgency (urgency is the advisory Jev tier; opt-in only)",
+      "number",
+    )
     .option("--direction <asc|desc>", "Sort direction: asc|desc", "desc")
     .option("--page <n>", "Page number (1-based)", "1")
     .option("--limit <n>", "Items per page", "25")
@@ -110,7 +114,7 @@ export function registerMaintainerCommand(program: Command): void {
         };
 
         const sort: WorklistSort = {
-          field: (opts.sort as "urgency" | "number" | "updatedAt" | "score") || "urgency",
+          field: (opts.sort as "urgency" | "number" | "updatedAt" | "score") || "number",
           direction: (opts.direction as "asc" | "desc") || "desc",
         };
 

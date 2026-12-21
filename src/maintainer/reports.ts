@@ -58,21 +58,19 @@ function resolveGeneratedAt(items: MaintainerItem[], explicit?: string): string 
   return "2026-10-27T00:00:00.000Z";
 }
 
+/**
+ * Report order uses only deterministic facts: quality score, then number.
+ * Jev urgency is advisory and shown in its own column, never used to order.
+ */
 function sortItemsDeterministically(items: MaintainerItem[]): MaintainerItem[] {
   return [...items].sort((a, b) => {
-    // 1. Urgency descending
-    const uA = getUrgencyWeight(a.urgency);
-    const uB = getUrgencyWeight(b.urgency);
-    if (uA !== uB) {
-      return uB - uA;
-    }
-    // 2. Quality score descending
+    // 1. Quality score descending
     const qA = a.qualityScore ?? -1;
     const qB = b.qualityScore ?? -1;
     if (qA !== qB) {
       return qB - qA;
     }
-    // 3. Stable tie-breaker: number ascending
+    // 2. Stable tie-breaker: number ascending
     return a.number - b.number;
   });
 }

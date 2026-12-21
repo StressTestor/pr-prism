@@ -306,6 +306,10 @@ export function registerPipelineCommand(program: Command): void {
     .option("--dry-run", "Dry run: simulate execution without paid model calls")
     .option("--max-jobs <number>", "Hard stop ceiling on paid LLM review calls", "0")
     .option("--seed-queue", "Seed review queue during triage plan stage", true)
+    .option(
+      "--jev-routing",
+      "Opt in: let stored Jev decisions set calibration, review groups, and queue seeding (advisory-only by default)",
+    )
     .option("--db <path>", "Path to primary prism SQLite database")
     .option("--decisions-db <path>", "Path to Jev decisions SQLite database")
     .option("--queue-db <path>", "Path to durable review queue SQLite database")
@@ -332,6 +336,8 @@ export function registerPipelineCommand(program: Command): void {
 
       try {
         jevStore = openDecisionStore(decisionsDbPath);
+        // Jev is advisory: calibration, plan groups, and queue seeding read it only with --jev-routing.
+        const routingStore = opts.jevRouting ? jevStore : undefined;
         const items = ctx.store.getAllItems(ctx.repoFull) as unknown as PRItem[];
         console.log(chalk.dim(`Loaded ${items.length} item(s) from ${ctx.repoFull}\n`));
 
@@ -405,7 +411,11 @@ export function registerPipelineCommand(program: Command): void {
         if (fromStage <= 6 && toStage >= 6) {
           const s = ora("Stage 6: Calibrating priority with P0 negative controls...").start();
           const calibratedItems = items.map((item) => {
-            const decision = jevStore?.getDecision(ctx.repoFull, (item.type as "pr" | "issue") || "pr", item.number);
+            const decision = routingStore?.getDecision(
+              ctx.repoFull,
+              (item.type as "pr" | "issue") || "pr",
+              item.number,
+            );
             const originalBand =
               decision?.derived?.priorityTier || (decision as any)?.priority_tier || "P3_ROUTINE_LOCAL";
             const originalReasons = decision?.routing?.escalationReasons || [];
@@ -422,7 +432,11 @@ export function registerPipelineCommand(program: Command): void {
           for (const item of items) itemMap.set(item.number, item);
 
           const planInputEntries: TriagePlanInputEntry[] = items.map((item) => {
-            const decision = jevStore?.getDecision(ctx.repoFull, (item.type as "pr" | "issue") || "pr", item.number);
+            const decision = routingStore?.getDecision(
+              ctx.repoFull,
+              (item.type as "pr" | "issue") || "pr",
+              item.number,
+            );
             const isVerifiedClosure = verifiedClosureItems.has(item.number);
             const closureNote = verifiedClosureItems.get(item.number);
 
@@ -548,6 +562,13 @@ export function registerPipelineCommand(program: Command): void {
                 seededCount++;
               }
               s.succeed(`Stage 7 complete: Triage plan saved, seeded ${seededCount} review jobs into queue`);
+              if (seededCount === 0 && !opts.jevRouting) {
+                console.log(
+                  chalk.yellow(
+                    "No review jobs seeded: review groups are assigned only from Jev routing. Pass --jev-routing to use stored Jev decisions.",
+                  ),
+                );
+              }
             } finally {
               queue.close();
             }
