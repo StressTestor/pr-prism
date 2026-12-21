@@ -237,9 +237,74 @@ export function loadMultiAccountProfilesFromEnv(env: NodeJS.ProcessEnv = process
 }
 
 /**
+ * Status-first classification. Returns null for statuses with no dedicated rule
+ * (for example 404 or 409) so the caller falls through to its default.
+ *
+ * - 400/422: the request itself is bad. Permanent job failure, never retried on any account.
+ * - 401/403: credential rejected. Disable that account; the job is requeued for healthy accounts.
+ * - 402: account out of credit. Disable that account; the job is requeued for healthy accounts.
+ * - 429: rate limited. Cooldown and retry.
+ * - 5xx: transient.
+ */
+function classifyByHttpStatus(status: number, message: string, code: unknown): ClassifiedError | null {
+  const errorCode = typeof code === "string" && code ? code : undefined;
+  if (status === 400 || status === 422) {
+    return {
+      kind: "request_rejected",
+      httpStatus: status,
+      errorCode: errorCode || "REQUEST_REJECTED",
+      message,
+      retryableOnOtherAccount: false,
+      disableAccount: false,
+    };
+  }
+  if (status === 401 || status === 403) {
+    return {
+      kind: "auth_failed",
+      httpStatus: status,
+      errorCode: message.toLowerCase().includes("upgrade_required") ? "UPGRADE_REQUIRED" : errorCode || "AUTH_FAILED",
+      message,
+      retryableOnOtherAccount: true,
+      disableAccount: true,
+    };
+  }
+  if (status === 402) {
+    return {
+      kind: "credit_exhausted",
+      httpStatus: status,
+      errorCode: errorCode || "CREDIT_EXHAUSTED",
+      message,
+      retryableOnOtherAccount: true,
+      disableAccount: true,
+    };
+  }
+  if (status === 429) {
+    return {
+      kind: "rate_limited",
+      httpStatus: status,
+      errorCode: errorCode || "RATE_LIMITED",
+      message,
+      retryableOnOtherAccount: true,
+      disableAccount: false,
+    };
+  }
+  if (status >= 500 && status <= 599) {
+    return {
+      kind: "transient_error",
+      httpStatus: status,
+      errorCode: errorCode || "TRANSIENT_ERROR",
+      message,
+      retryableOnOtherAccount: true,
+      disableAccount: false,
+    };
+  }
+  return null;
+}
+
+/**
  * Classifies an error thrown during review execution into typed categories:
- * - auth_failed: 401 or 403 upgrade_required (disables account, retryable on other accounts)
- * - credit_exhausted: 402 or quota exceeded (disables account, retryable on other accounts)
+ * - auth_failed: 401 or 403 (disables account, job requeued for other accounts)
+ * - credit_exhausted: 402 or quota exceeded (disables account, job requeued for other accounts)
  * - rate_limited: 429 (backs off exponential cooldown)
  * - request_rejected: 400 or 422 HTTP provider rejection (marks job rejected_permanent, NEVER retried!)
  * - transient_error: 5xx, network timeouts, or model output validation issues (retryable up to max attempts)
@@ -283,17 +348,22 @@ export function classifyProviderError(err: unknown): ClassifiedError {
     };
   }
 
-  // 1. Request rejected: Bad Request / Unprocessable / Content Policy from provider endpoint -> NEVER retry across accounts!
+  // An HTTP status, when present, is authoritative. Message heuristics below only
+  // apply to errors that carry no status (network failures, hand-built errors),
+  // so a 5xx whose body happens to mention "billing" cannot disable an account.
+  if (status !== undefined) {
+    const byStatus = classifyByHttpStatus(status, rawMessage, anyErr?.code);
+    if (byStatus) return byStatus;
+  }
+
+  // 1. Request rejected: content policy wording without a status -> NEVER retry across accounts.
   if (
-    status === 400 ||
-    status === 422 ||
-    lowerMsg.includes("content policy") ||
-    lowerMsg.includes("content_filter") ||
-    lowerMsg.includes("safety_check")
+    status === undefined &&
+    (lowerMsg.includes("content policy") || lowerMsg.includes("content_filter") || lowerMsg.includes("safety_check"))
   ) {
     return {
       kind: "request_rejected",
-      httpStatus: status ?? (lowerMsg.includes("422") ? 422 : 400),
+      httpStatus: lowerMsg.includes("422") ? 422 : 400,
       errorCode: anyErr?.code || "REQUEST_REJECTED",
       message: rawMessage,
       retryableOnOtherAccount: false,
@@ -301,24 +371,17 @@ export function classifyProviderError(err: unknown): ClassifiedError {
     };
   }
 
-  // 2. Auth failed: 401, or 403 upgrade_required / forbidden
+  // 2. Auth failed (no status): upgrade_required / unauthorized wording
   if (
-    status === 401 ||
-    (status === 403 &&
-      (lowerMsg.includes("upgrade_required") ||
-        lowerMsg.includes("unauthorized") ||
-        lowerMsg.includes("forbidden") ||
-        lowerMsg.includes("permission") ||
-        lowerMsg.includes("invalid key") ||
-        lowerMsg.includes("api key"))) ||
-    lowerMsg.includes("upgrade_required") ||
-    lowerMsg.includes("unauthorized") ||
-    lowerMsg.includes("invalid api key") ||
-    lowerMsg.includes("auth_failed")
+    status === undefined &&
+    (lowerMsg.includes("upgrade_required") ||
+      lowerMsg.includes("unauthorized") ||
+      lowerMsg.includes("invalid api key") ||
+      lowerMsg.includes("auth_failed"))
   ) {
     return {
       kind: "auth_failed",
-      httpStatus: status ?? (lowerMsg.includes("403") ? 403 : 401),
+      httpStatus: lowerMsg.includes("403") ? 403 : 401,
       errorCode: lowerMsg.includes("upgrade_required") ? "UPGRADE_REQUIRED" : anyErr?.code || "AUTH_FAILED",
       message: rawMessage,
       retryableOnOtherAccount: true,
@@ -326,19 +389,19 @@ export function classifyProviderError(err: unknown): ClassifiedError {
     };
   }
 
-  // 3. Credit exhausted: 402 or credit / quota message
+  // 3. Credit exhausted (no status): credit / quota wording
   if (
-    status === 402 ||
-    lowerMsg.includes("credit_exhausted") ||
-    lowerMsg.includes("insufficient credit") ||
-    lowerMsg.includes("quota exceeded") ||
-    lowerMsg.includes("payment required") ||
-    lowerMsg.includes("balance") ||
-    lowerMsg.includes("billing")
+    status === undefined &&
+    (lowerMsg.includes("credit_exhausted") ||
+      lowerMsg.includes("insufficient credit") ||
+      lowerMsg.includes("quota exceeded") ||
+      lowerMsg.includes("payment required") ||
+      lowerMsg.includes("balance") ||
+      lowerMsg.includes("billing"))
   ) {
     return {
       kind: "credit_exhausted",
-      httpStatus: status ?? 402,
+      httpStatus: 402,
       errorCode: anyErr?.code || "CREDIT_EXHAUSTED",
       message: rawMessage,
       retryableOnOtherAccount: true,
@@ -346,12 +409,10 @@ export function classifyProviderError(err: unknown): ClassifiedError {
     };
   }
 
-  // 4. Rate limited: 429
+  // 4. Rate limited (no status): rate limit wording
   if (
-    status === 429 ||
-    lowerMsg.includes("rate_limited") ||
-    lowerMsg.includes("rate limit") ||
-    lowerMsg.includes("too many requests")
+    status === undefined &&
+    (lowerMsg.includes("rate_limited") || lowerMsg.includes("rate limit") || lowerMsg.includes("too many requests"))
   ) {
     return {
       kind: "rate_limited",
