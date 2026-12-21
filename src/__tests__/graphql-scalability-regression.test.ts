@@ -595,7 +595,7 @@ describe("PR-Prism v4 GraphQL Ingestion Scalability Remediation", () => {
   });
 
   describe("E. Metadata preservation: Richer GraphQL metadata surviving lower-fidelity REST updates", () => {
-    it("preserves GraphQL CI, reviewCount, hasTests, closesIssues, additions/deletions/changedFiles when updated via REST", () => {
+    it("clears GraphQL-only drifting fields and keeps head-derived fields when the head commit is unchanged", () => {
       const existingGraphQLMetadata = {
         author: "contributor-alice",
         authorIsBot: false,
@@ -637,8 +637,8 @@ describe("PR-Prism v4 GraphQL Ingestion Scalability Remediation", () => {
         additions: undefined,
         deletions: undefined,
         changedFiles: undefined,
-        headRefOid: undefined,
-        nodeId: undefined,
+        headRefOid: "commit_sha_123",
+        nodeId: "PR_kw12345",
       };
 
       const freshRestMetadata = itemMetadata(restItem, "rest");
@@ -647,13 +647,13 @@ describe("PR-Prism v4 GraphQL Ingestion Scalability Remediation", () => {
 
       const preserved = preserveItemMetadata(freshRestMetadata, existingGraphQLMetadata);
 
-      // Provenance remains "graphql" because high-fidelity signals are preserved
+      // Drifting fields REST cannot observe become unknown instead of keeping stale values
+      expect(preserved.ciStatus).toBeUndefined();
+      expect(preserved.reviewCount).toBeUndefined();
+      expect(preserved.closesIssues).toBeUndefined();
+      // Head commit unchanged: head-derived GraphQL signals still hold
       expect(preserved.provenance).toBe("graphql");
-      // Rich signals preserved from GraphQL
-      expect(preserved.ciStatus).toBe("success");
-      expect(preserved.reviewCount).toBe(3);
       expect(preserved.hasTests).toBe(true);
-      expect(preserved.closesIssues).toEqual([42, 88]);
       expect(preserved.additions).toBe(142);
       expect(preserved.deletions).toBe(18);
       expect(preserved.changedFiles).toBe(4);
@@ -666,7 +666,7 @@ describe("PR-Prism v4 GraphQL Ingestion Scalability Remediation", () => {
       expect(preserved.labels).toEqual(["merged", "v4"]);
     });
 
-    it("preserves rich metadata end-to-end in SQLite store during runScan with REST", async () => {
+    it("clears stale GraphQL-only metadata end-to-end in SQLite store during runScan with REST", async () => {
       const dir = mkdtempSync(resolve(tmpdir(), "prism-meta-preservation-"));
       const dbPath = resolve(dir, "test.db");
       const store = new VectorStore(dbPath, 2, "test-model");
@@ -764,13 +764,10 @@ describe("PR-Prism v4 GraphQL Ingestion Scalability Remediation", () => {
         await runScan(ctxREST as any, { useRest: true });
 
         const itemAfterREST = store.getByNumber("owner/repo", 200);
-        // Rich GraphQL signals MUST survive!
-        expect(itemAfterREST?.metadata.ciStatus).toBe("success");
-        expect(itemAfterREST?.metadata.reviewCount).toBe(4);
-        expect(itemAfterREST?.metadata.hasTests).toBe(true);
-        expect(itemAfterREST?.metadata.additions).toBe(200);
-        expect(itemAfterREST?.metadata.closesIssues).toEqual([99]);
-        expect(itemAfterREST?.metadata.provenance).toBe("graphql");
+        // The REST scan updated the item (new updatedAt), so GraphQL-only drifting fields are unknown again
+        expect(itemAfterREST?.metadata.ciStatus).toBeUndefined();
+        expect(itemAfterREST?.metadata.reviewCount).toBeUndefined();
+        expect(itemAfterREST?.metadata.closesIssues).toBeUndefined();
         // Updated REST fields are reflected:
         expect(itemAfterREST?.title).toBe("Initial PR with Updated Body");
         expect(itemAfterREST?.metadata.labels).toEqual(["bug", "reviewed"]);

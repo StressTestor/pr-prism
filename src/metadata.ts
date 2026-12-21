@@ -65,10 +65,15 @@ export function itemMetadata(item: PRItem, source?: "graphql" | "rest"): ItemMet
 }
 
 /**
- * Merges fresh item metadata with existing stored metadata, ensuring that
- * high-fidelity fields (ciStatus, hasTests, reviewCount, additions, deletions,
- * changedFiles, closesIssues, nodeId, headRefOid) are never silently erased
- * when updating from a lower-fidelity source such as REST.
+ * Merges fresh item metadata with the stored copy for a lower-fidelity scan
+ * (REST), which cannot observe every field.
+ *
+ * Fields that drift independently of the head commit (ciStatus, reviewCount,
+ * closesIssues) always take the fresh value: when the scan did not fetch them
+ * they become unknown rather than keeping a value that may be wrong. Fields
+ * derived from the head commit's diff (hasTests, additions, deletions,
+ * changedFiles) are kept only while the head commit is provably unchanged.
+ * nodeId and headRefOid are identifiers and fall back to the stored value.
  */
 export function preserveItemMetadata(
   fresh: ItemMetadata,
@@ -78,38 +83,36 @@ export function preserveItemMetadata(
     return fresh;
   }
 
-  const ciStatus = fresh.ciStatus !== undefined ? fresh.ciStatus : (existing.ciStatus as PRItem["ciStatus"]);
-  const reviewCount =
-    fresh.reviewCount !== undefined ? fresh.reviewCount : (existing.reviewCount as number | undefined);
-  const hasTests = fresh.hasTests !== undefined ? fresh.hasTests : (existing.hasTests as boolean | undefined);
-  const additions = fresh.additions !== undefined ? fresh.additions : (existing.additions as number | undefined);
-  const deletions = fresh.deletions !== undefined ? fresh.deletions : (existing.deletions as number | undefined);
-  const changedFiles =
-    fresh.changedFiles !== undefined ? fresh.changedFiles : (existing.changedFiles as number | undefined);
-  const closesIssues =
-    fresh.closesIssues !== undefined ? fresh.closesIssues : (existing.closesIssues as number[] | undefined);
   const headRefOid = fresh.headRefOid !== undefined ? fresh.headRefOid : (existing.headRefOid as string | undefined);
   const nodeId = fresh.nodeId !== undefined ? fresh.nodeId : (existing.nodeId as string | undefined);
 
-  const hasGraphQLFields =
-    ciStatus !== undefined || reviewCount !== undefined || hasTests !== undefined || closesIssues !== undefined;
+  const headUnchanged =
+    fresh.headRefOid !== undefined && existing.headRefOid !== undefined && fresh.headRefOid === existing.headRefOid;
+  const keep = <T>(freshValue: T | undefined, key: string): T | undefined =>
+    freshValue !== undefined
+      ? freshValue
+      : headUnchanged
+        ? ((existing as Record<string, unknown>)[key] as T | undefined)
+        : undefined;
 
-  let provenance: MetadataProvenance = fresh.provenance ?? "rest";
-  if (fresh.provenance === "graphql") {
-    provenance = "graphql";
-  } else if (existing.provenance === "graphql" || hasGraphQLFields) {
-    provenance = "graphql";
-  }
+  const hasTests = keep(fresh.hasTests, "hasTests");
+  const additions = keep(fresh.additions, "additions");
+  const deletions = keep(fresh.deletions, "deletions");
+  const changedFiles = keep(fresh.changedFiles, "changedFiles");
+
+  const hasGraphQLFields =
+    fresh.ciStatus !== undefined ||
+    fresh.reviewCount !== undefined ||
+    fresh.closesIssues !== undefined ||
+    hasTests !== undefined;
+  const provenance: MetadataProvenance = fresh.provenance === "graphql" || hasGraphQLFields ? "graphql" : "rest";
 
   return {
     ...fresh,
-    ciStatus,
-    reviewCount,
     hasTests,
     additions,
     deletions,
     changedFiles,
-    closesIssues,
     headRefOid,
     nodeId,
     provenance,
