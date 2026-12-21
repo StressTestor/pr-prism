@@ -830,28 +830,16 @@ describe("Bounded Execution Safety", () => {
     queue.close();
   });
 
-  it("max-jobs=0 is treated as unbounded (all jobs processed)", async () => {
+  it("max-jobs=0 is rejected instead of meaning unbounded", () => {
     const queue = new DurableReviewQueue(":memory:");
-    const TOTAL = 5;
-    for (let i = 1; i <= TOTAL; i++) {
-      queue.enqueueJob(makeJob({ repo: "unbounded/test", itemNumber: i, inputFingerprint: `fp-unbounded-${i}` }));
-    }
-
-    const scheduler = new MultiProviderReviewScheduler(queue, makeProfiles(1), {
-      pollIntervalMs: 5,
-      maxJobs: 0, // 0 = unbounded
-      workerFn: async () => ({
-        result: { recommendation: "merge" },
-        promptTokens: 5,
-        completionTokens: 10,
-      }),
-    });
-
-    const result = await scheduler.start();
-    // maxJobs=0 should process all (implementation may treat 0 as unbounded or no-op)
-    // We accept either all processed or 0 (if 0 is rejected) — document behavior
-    expect(result.completedJobs >= 0).toBe(true);
-
+    expect(
+      () =>
+        new MultiProviderReviewScheduler(queue, makeProfiles(1), {
+          pollIntervalMs: 5,
+          maxJobs: 0,
+          workerFn: async () => ({ result: { recommendation: "merge" } }),
+        }),
+    ).toThrow(/maxJobs must be a positive integer/);
     queue.close();
   });
 

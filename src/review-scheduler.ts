@@ -70,7 +70,11 @@ export interface ReviewSchedulerOptions {
   maxConsecutive429?: number;
   pollIntervalMs?: number;
   drainWhenEmpty?: boolean;
-  /** Hard cap on the number of completed LLM calls. Safety gate for smoke tests. */
+  /**
+   * Hard cap on provider calls dispatched by this scheduler run, counting failed
+   * calls and retries. Must be a positive integer; omit for no cap. Pre-flight
+   * auth probes (verifyAccountsIndependently) are outside the scheduler and not counted.
+   */
   maxJobs?: number;
   /** Global cap on total in-flight jobs across all accounts (default: unlimited) */
   maxActiveJobs?: number;
@@ -94,6 +98,8 @@ export interface ReviewSchedulerOptions {
 }
 
 export interface SchedulerRunResult {
+  /** Provider calls dispatched by this run (successes, failures and retries). */
+  dispatchedCalls: number;
   completedJobs: number;
   failedJobs: number;
   rejectedJobs: number;
@@ -640,6 +646,8 @@ export class MultiProviderReviewScheduler {
   private stopped = false;
   private abortController = new AbortController();
   public completedJobCount = 0;
+  /** Provider calls dispatched so far; reserved synchronously before each call. */
+  public dispatchedCallCount = 0;
 
   constructor(queue: DurableReviewQueue, profiles: ReviewAccountProfile[], options: ReviewSchedulerOptions = {}) {
     this.maxProviderAccounts = options.maxProviderAccounts ?? MAX_PROVIDER_ACCOUNTS;
@@ -647,6 +655,10 @@ export class MultiProviderReviewScheduler {
       throw new Error(
         `Configuration error: Exceeded maximum allowed provider accounts (${this.maxProviderAccounts}). Got ${profiles.length}.`,
       );
+    }
+
+    if (options.maxJobs !== undefined && !(Number.isSafeInteger(options.maxJobs) && options.maxJobs > 0)) {
+      throw new Error(`maxJobs must be a positive integer when set (got ${String(options.maxJobs)})`);
     }
 
     this.queue = queue;
@@ -858,9 +870,9 @@ export class MultiProviderReviewScheduler {
     const accountId = profile.accountId;
 
     while (!this.stopped && !signal?.aborted && !this.disabledAccounts.has(accountId)) {
-      // 0. Safety gate: check if maxJobs cap has been reached
-      if (this.maxJobs !== undefined && this.maxJobs > 0 && this.completedJobCount >= this.maxJobs) {
-        this.stop();
+      // 0. Safety gate: stop this loop once the dispatch budget is spent. Other loops
+      // finish their in-flight calls; nothing is aborted.
+      if (this.dispatchBudgetSpent()) {
         break;
       }
 
@@ -882,7 +894,12 @@ export class MultiProviderReviewScheduler {
         continue;
       }
 
-      // 2. Claim next job
+      // 2. Claim next job. The budget check, the claim and the reservation below run
+      // in one synchronous stretch, so concurrent loops in this process cannot
+      // interleave between them and overshoot the cap.
+      if (this.dispatchBudgetSpent()) {
+        break;
+      }
       const claimed = this.queue.claimNextJobForAccount(accountId, this.leaseDurationMs, Date.now(), this.claimFilter);
 
       if (!claimed) {
@@ -897,6 +914,9 @@ export class MultiProviderReviewScheduler {
         await this.sleep(this.pollIntervalMs, signal);
         continue;
       }
+
+      // 2b. Reserve the dispatch slot before any await. Retries and failures count.
+      this.dispatchedCallCount++;
 
       // 3. Concurrency check: enforce concurrency limits
       const currentInFlight = (this.inFlightByAccount.get(accountId) || 0) + 1;
@@ -996,10 +1016,6 @@ export class MultiProviderReviewScheduler {
         });
 
         this.completedJobCount++;
-        if (this.maxJobs !== undefined && this.maxJobs > 0 && this.completedJobCount >= this.maxJobs) {
-          this.stop();
-          break;
-        }
       } catch (err: any) {
         if (heartbeatTimer) {
           clearInterval(heartbeatTimer);
@@ -1042,6 +1058,10 @@ export class MultiProviderReviewScheduler {
         this.inFlightByAccount.set(accountId, updatedInFlight);
       }
     }
+  }
+
+  private dispatchBudgetSpent(): boolean {
+    return this.maxJobs !== undefined && this.dispatchedCallCount >= this.maxJobs;
   }
 
   /**
@@ -1116,6 +1136,7 @@ export class MultiProviderReviewScheduler {
     }
 
     return {
+      dispatchedCalls: this.dispatchedCallCount,
       completedJobs: stats.completed,
       failedJobs: stats.failed,
       rejectedJobs: stats.rejected_permanent,
