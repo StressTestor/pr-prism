@@ -333,6 +333,17 @@ describe("Transient failure retry", () => {
     expect(store.snapshot(repo, "pr").counts.completed_current).toBe(1);
   });
 
+  it("does not count unpaid GitHub failures toward the paid retry cap", async () => {
+    const { store, dir } = setup();
+    store.put(evidence(1));
+    const source = sourceOf(() => {
+      throw new Error("GitHub read failed (502); inventory is incomplete");
+    });
+    for (let i = 0; i < 5; i++) await run(store, dir, source, ok, { runId: `gh${i}` });
+    expect(jobsOf(store)[0]).toMatchObject({ state: "partial", reason: "transient_failure" });
+    expect(store.snapshot(repo, "pr").runs.reduce((n, r) => n + r.spent, 0)).toBe(0);
+  });
+
   it("marks a job cancelled before any paid call as recoverable", async () => {
     const { store, dir } = setup();
     store.put(evidence(1));

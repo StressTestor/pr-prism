@@ -166,8 +166,9 @@ function exportDraft(dir: string, job: Job, snapshot: unknown) {
     `# Unverified ${job.kind} #${job.number}\n\nEvidence: ${job.fingerprint}\n\nIndependent source/test verification and fresh remote checks required.\n\n${fence}json\n${json}\n${fence}\n`,
   );
 }
-// A job that keeps failing transiently (including paid provider 5xx/429 attempts) is retried in
-// later runs at most this many times per evidence version, then marked failed/retry_limit.
+// A job whose paid provider attempts keep failing transiently (5xx/408/429) is retried in later runs
+// until it has this many failed paid attempts for its evidence version, then marked failed/retry_limit.
+// Unpaid transient failures (GitHub errors before a call) spend no budget and are not counted.
 export const MAX_TRANSIENT_FAILURES = 3;
 function transientFailure(error: unknown, paid: boolean): boolean {
   if (!(error instanceof Error)) return false;
@@ -362,7 +363,7 @@ export async function runOperations(opts: {
           next = ["partial", "github_cooldown"];
         } else if (transientFailure(error, Boolean(attempt)))
           next =
-            store.transientFailures(job.id) + 1 >= MAX_TRANSIENT_FAILURES
+            attempt && store.paidFailures(job.id) >= MAX_TRANSIENT_FAILURES
               ? ["failed", "retry_limit"]
               : ["partial", "transient_failure"];
         else next = ["failed", attempt ? "provider_or_schema_failure" : "remote_or_export_failure"];

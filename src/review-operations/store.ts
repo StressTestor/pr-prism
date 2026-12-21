@@ -226,14 +226,10 @@ export class OperationsStore {
       })
       .immediate();
   }
-  // Transient failures already recorded for this evidence version (cooldowns are not counted).
-  transientFailures(id: string): number {
+  // Paid attempts that failed with a known outcome for this evidence version (one job id).
+  paidFailures(id: string): number {
     return (
-      this.db
-        .prepare(
-          "SELECT COUNT(*) n FROM v5_events WHERE job=? AND kind='partial' AND json_extract(value,'$.reason')='transient_failure'",
-        )
-        .get(id) as { n: number }
+      this.db.prepare("SELECT COUNT(*) n FROM v5_attempts WHERE job=? AND state='failed'").get(id) as { n: number }
     ).n;
   }
   ownedSet(id: string, owner: string, state: State, reason: string | null = null) {
