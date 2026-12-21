@@ -54,9 +54,9 @@ src/                    # CLI tool (published to npm as prism-triage)
   decisions/            # optional jev typed-decision layer (see key patterns); off by default, advisory only
   prioritization.ts     # deterministic ranking + escalation policy on top of scorer.ts signals
   deep-reviewer.ts      # diff-grounded PR review and issue review schemas, untrusted input isolated in prompts
-  review/               # review model tiers, output validation + error taxonomy
+  review/               # review model tiers, output validation + error taxonomy, account-policy.ts (one account per provider endpoint, v4 and v5)
   review-queue.ts       # durable SQLite review queue: per-account single lease, checkpoints, usage ledger
-  review-scheduler.ts   # provider account profiles (REVIEW_ACCOUNT_N_* / FEATHERLESS_API_KEY_N, max 5), key fingerprints only
+  review-scheduler.ts   # provider account profiles (REVIEW_ACCOUNT_N_* / FEATHERLESS_API_KEY_N, max 5, one per endpoint), key fingerprints only
   review-operations/    # v5 `review --all-open`: separate db, GET-only github reads, metadata-first reconcile,
                         # selective evidence hydration, bounded --max-new-calls, crash recovery
   embeddings.ts         # 5 embedding providers, batch processing, dimension detection; generic openai provider honors EMBEDDING_BASE_URL (any OpenAI-compatible endpoint) + explicit EMBEDDING_DIMENSIONS for unknown models; provider-selected reduction carries a versioned vector-space identity in the config hash and a mismatched db fails closed (re-embed/reset to proceed)

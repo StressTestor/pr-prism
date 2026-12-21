@@ -24,7 +24,8 @@ the v4 maintainer workflows and v5 backlog review from #32, thanks @alteixeira20
   `decisions.enabled: true`, and advisory only: default ordering, closure verification and review
   seeding ignore it unless you pass `--sort urgency` or `--jev-routing`
 - v4 durable review queue (`prism review --queue-db`): sqlite leases, checkpoints, a usage ledger,
-  multi-account scheduling and a `--max-jobs` cap that counts every dispatched call, retries included
+  scheduling across up to 5 accounts (one per provider endpoint) and a `--max-jobs` cap that
+  counts every dispatched call, retries included
 - v5 backlog review (`prism review --all-open`): a separate database, GET-only github reads,
   metadata-first reconciliation, selective evidence hydration, an atomic `--max-new-calls` budget
   and crash recovery that never re-sends an uncertain paid call on its own
@@ -35,6 +36,13 @@ the v4 maintainer workflows and v5 backlog review from #32, thanks @alteixeira20
 
 - the cli and github client are split into `src/cli/commands/*` and `src/github/*`. no command or
   flag changed
+
+### provider terms
+
+review accounts are limited to one per provider endpoint in both v4 and v5. running several keys
+against one provider to raise its rate or concurrency limit is what provider terms prohibit
+(featherless: "exceeding any rate limits", "bypassing any protective measures"), and featherless
+chat plans are for personal interactive use. automated review runs belong on a pay-as-you-go plan.
 
 ### known limitations
 
