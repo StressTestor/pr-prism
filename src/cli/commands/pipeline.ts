@@ -576,7 +576,7 @@ export function registerPipelineCommand(program: Command): void {
           if (maxJobs === 0 || opts.dryRun) {
             console.log(
               chalk.yellow(
-                "Stage 8 (Paid Reviews): Skipped inference (dry-run mode or --max-jobs 0). Run 'prism review --resume --max-jobs N' to execute.",
+                `Stage 8 (Paid Reviews): Skipped inference (dry-run mode or --max-jobs 0). Run 'prism review --queue-db ${queueDbPath} --max-jobs N' to execute.`,
               ),
             );
           } else {

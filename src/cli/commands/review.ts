@@ -376,7 +376,8 @@ export function registerReviewCommand(program: Command): void {
           // Bounded smoke test safety banner
           const maxJobs = runOpts.maxJobs;
           if (maxJobs !== undefined) {
-            console.log(
+            // stderr, so --json stdout stays parseable
+            console.error(
               chalk.yellow(
                 `⚠ Bounded run: at most ${maxJobs} review call(s), failures and retries included. This is a SMOKE TEST mode.`,
               ),
