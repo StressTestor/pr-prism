@@ -346,7 +346,7 @@ describe("PR-Prism v4 GraphQL Ingestion Scalability Remediation", () => {
       const graphqlMock = vi.fn().mockImplementation(async (_query: string, vars: any) => {
         pageSizesObserved.push(vars.pageSize);
         if (pageSizesObserved.length === 1) {
-          // First attempt at starting size 50 fails with 502
+          // First attempt at the default size (100) fails with 502
           const err: any = new Error("HTTP 502 Bad Gateway");
           err.status = 502;
           throw err;
@@ -376,8 +376,8 @@ describe("PR-Prism v4 GraphQL Ingestion Scalability Remediation", () => {
       const items = await client.fetchPRsGraphQL();
       expect(items).toHaveLength(1);
       expect(pageSizesObserved).toHaveLength(2);
-      expect(pageSizesObserved[0]).toBe(50); // initial default
-      expect(pageSizesObserved[1]).toBe(25); // halved to relieve GitHub complexity
+      expect(pageSizesObserved[0]).toBe(100); // initial default
+      expect(pageSizesObserved[1]).toBe(50); // halved to relieve GitHub complexity
       expect(instantSleep).toHaveBeenCalledTimes(1);
     });
 
@@ -417,7 +417,7 @@ describe("PR-Prism v4 GraphQL Ingestion Scalability Remediation", () => {
 
       const items = await client.fetchPRsGraphQL();
       expect(items).toHaveLength(1);
-      expect(pageSizesObserved).toEqual([50, 25, 12]);
+      expect(pageSizesObserved).toEqual([100, 50, 25]);
       expect(instantSleep).toHaveBeenCalledTimes(2);
     });
   });

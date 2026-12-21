@@ -1,6 +1,7 @@
 import type { PRItem } from "../../types.js";
 import { normalizeGraphQLPR } from "../normalization/items.js";
 import type { FetchOptions, GitHubContext } from "../types.js";
+import { AdaptivePageSize, MIN_GRAPHQL_PAGE_SIZE } from "./page-size.js";
 import { PRS_QUERY } from "./queries.js";
 
 export async function fetchPRsGraphQL(context: GitHubContext, opts: FetchOptions = {}): Promise<PRItem[]> {
@@ -23,20 +24,16 @@ export async function fetchPRsGraphQL(context: GitHubContext, opts: FetchOptions
   const seenNumbers = new Set<number>();
   const seenCursors = new Set<string>();
 
-  // Starting page size: default 50 for safety against 502s on historical data (or batchSize if specified, min 5, max 100)
-  let currentPageSize = Math.min(Math.max(opts.batchSize ?? 50, 5), 100);
-  const minPageSize = 5;
+  const pageSize = new AdaptivePageSize(opts.batchSize);
 
   while (items.length < maxItems) {
     const remaining = maxItems - items.length;
-    let queryPageSize = Math.min(currentPageSize, remaining);
+    let queryPageSize = Math.min(pageSize.current, remaining);
 
     const result: any = await context.withBackoff(async (attempt = 0) => {
-      // Adaptive page-size reduction: if an attempt failed with a transient error (502, 504, timeout),
-      // halve the page size for this and subsequent requests to relieve GitHub backend complexity
-      if (attempt > 0 && queryPageSize > minPageSize) {
-        queryPageSize = Math.max(minPageSize, Math.floor(queryPageSize / 2));
-        currentPageSize = queryPageSize;
+      // A retried request halves the page size to relieve GitHub backend complexity
+      if (attempt > 0 && queryPageSize > MIN_GRAPHQL_PAGE_SIZE) {
+        queryPageSize = pageSize.shrinkFrom(queryPageSize);
         console.warn(
           `Adaptive GraphQL retry: reduced page size to ${queryPageSize} for ${context.owner}/${context.repo}`,
         );
@@ -59,6 +56,7 @@ export async function fetchPRsGraphQL(context: GitHubContext, opts: FetchOptions
       throw new Error(`GraphQL query error: ${msg}`);
     }
     context.rateLimiter.updateFromGraphQL((result as any).extensions);
+    pageSize.recordSuccess();
 
     const prs = result.repository?.pullRequests;
     if (!prs) {

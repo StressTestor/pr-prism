@@ -1,6 +1,7 @@
 import type { PRItem } from "../../types.js";
 import { normalizeGraphQLIssue } from "../normalization/items.js";
 import type { FetchOptions, GitHubContext } from "../types.js";
+import { AdaptivePageSize, MIN_GRAPHQL_PAGE_SIZE } from "./page-size.js";
 import { ISSUES_QUERY } from "./queries.js";
 
 export async function fetchIssuesGraphQL(context: GitHubContext, opts: FetchOptions = {}): Promise<PRItem[]> {
@@ -14,17 +15,16 @@ export async function fetchIssuesGraphQL(context: GitHubContext, opts: FetchOpti
   const seenNumbers = new Set<number>();
   const seenCursors = new Set<string>();
 
-  let currentPageSize = Math.min(Math.max(opts.batchSize ?? 100, 5), 100);
-  const minPageSize = 5;
+  const pageSize = new AdaptivePageSize(opts.batchSize);
 
   while (items.length < maxItems) {
     const remaining = maxItems - items.length;
-    let queryPageSize = Math.min(currentPageSize, remaining);
+    let queryPageSize = Math.min(pageSize.current, remaining);
 
     const result: any = await context.withBackoff(async (attempt = 0) => {
-      if (attempt > 0 && queryPageSize > minPageSize) {
-        queryPageSize = Math.max(minPageSize, Math.floor(queryPageSize / 2));
-        currentPageSize = queryPageSize;
+      // A retried request halves the page size to relieve GitHub backend complexity
+      if (attempt > 0 && queryPageSize > MIN_GRAPHQL_PAGE_SIZE) {
+        queryPageSize = pageSize.shrinkFrom(queryPageSize);
         console.warn(
           `Adaptive GraphQL retry: reduced page size to ${queryPageSize} for issues in ${context.owner}/${context.repo}`,
         );
@@ -47,6 +47,7 @@ export async function fetchIssuesGraphQL(context: GitHubContext, opts: FetchOpti
       throw new Error(`GraphQL query error: ${msg}`);
     }
     context.rateLimiter.updateFromGraphQL((result as any).extensions);
+    pageSize.recordSuccess();
 
     const issues = result.repository?.issues;
     if (!issues) {
