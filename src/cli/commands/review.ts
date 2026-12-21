@@ -11,6 +11,7 @@ import { DurableReviewQueue } from "../../review-queue.js";
 import {
   loadMultiAccountProfilesFromEnv,
   MultiProviderReviewScheduler,
+  type ReviewAccountProfile,
   resolveAccountCredential,
   verifyAccountsIndependently,
 } from "../../review-scheduler.js";
@@ -42,25 +43,31 @@ export function registerReviewCommand(program: Command): void {
     .option("--dashboard", "V5: read-only terminal dashboard")
     .option("--refresh <seconds>", "Dashboard refresh interval", "5")
     .option("--deep", "Use Stage E grounded deep review schema (PR diff findings / dedicated Issue schema)")
-    .option("--verify-accounts", "Verify multi-account provider credentials independently before execution")
+    .option(
+      "--verify-accounts",
+      "Verify multi-account provider credentials and exit (one 1-token probe per account; --dry-run lists accounts without probing)",
+    )
     .option("--queue-db <path>", "Run or inspect durable multi-provider SQLite review queue")
     .option("--json", "Output results as JSON")
-    .option("--dry-run", "Show what would be processed without making any LLM API calls")
-    .option("--max-jobs <number>", "Hard cap on number of LLM calls in this run (safety gate for smoke tests)")
-    .option("--tier <tier>", "Force review tier: light | intermediate | complex")
+    .option("--dry-run", "Show what would be processed without making any LLM API calls (every review path)")
+    .option(
+      "--max-jobs <number>",
+      "--queue-db: hard cap on review calls dispatched in this run, counting failures and retries (the pre-flight auth probe, one per account, is not counted)",
+    )
+    .option("--tier <tier>", "--queue-db: force review tier: light | intermediate | complex")
     .option("--status", "Show queue status, active leases, recent failures, and per-account utilization")
-    .option("--resume", "Resume processing from last state skipping completed checkpoints")
+    .option("--resume", "Resume processing from last state skipping completed checkpoints (--queue-db always resumes)")
     .option("--prs-only", "Only process PR items from the queue")
     .option("--issues-only", "Only process issue items from the queue")
-    .option("--open-only", "Only process open items from the queue")
+    .option("--open-only", "Only process queue items whose payload has isOpen: true")
     .option("--account-stats", "Show per-account utilization breakdown and exit")
     .option("--verify-models", "Verify configured models exist on provider metadata endpoint before execution")
-    .option("--max-tokens <number>", "Override output token budget (e.g. 8192, 12288)")
+    .option("--max-tokens <number>", "--queue-db: override output token budget (e.g. 8192, 12288)")
     .option(
       "--quarantine-smoke-test",
       "Quarantine historical invalid smoke test checkpoints (PR #6357, Issue #1940, Issue #6224)",
     )
-    .action(async (numberArg: string | undefined, opts) => {
+    .action(async (numberArg: string | undefined, opts, command: Command) => {
       if (
         opts.operations ||
         opts.recover ||
@@ -77,9 +84,22 @@ export function registerReviewCommand(program: Command): void {
         return;
       }
       if (opts.status && !opts.queueDb) throw new Error("--status requires --queue-db for V4, or --operations for V5");
+      // Validate numeric/tier flags once, before any branch, so dry-run and real runs agree.
+      const runOpts = parseV4RunOptions(opts);
+      const typeFromCli = command.getOptionValueSource("type") === "cli";
+
       // 1. Preflight account credentials verification
       if (opts.verifyAccounts) {
+        rejectUnsupported(
+          "--verify-accounts",
+          "it only checks account credentials; a --queue-db run performs its own pre-flight check",
+          [...(numberArg ? ["<number>"] : []), ...presentFlags(opts, VERIFY_ACCOUNTS_UNSUPPORTED)],
+        );
         const profiles = loadMultiAccountProfilesFromEnv(process.env);
+        if (opts.dryRun) {
+          printAccountsDryRun(profiles, Boolean(opts.json));
+          return;
+        }
         const report = await verifyAccountsIndependently(profiles);
         if (opts.json) {
           console.log(JSON.stringify(report, null, 2));
@@ -106,6 +126,14 @@ export function registerReviewCommand(program: Command): void {
 
       // 2. Queue-based multi-account scheduling & inspection operations
       if (opts.queueDb) {
+        rejectUnsupported("--queue-db", "the queue decides which items are reviewed", [
+          ...(numberArg ? ["<number>"] : []),
+          ...presentFlags(opts, QUEUE_UNSUPPORTED),
+          ...(typeFromCli ? ["--type"] : []),
+        ]);
+        if (opts.dryRun && opts.quarantineSmokeTest) {
+          throw new Error("--dry-run cannot be combined with --quarantine-smoke-test, which rewrites queue rows");
+        }
         const queue = new DurableReviewQueue(opts.queueDb);
         try {
           // 2a. Quarantine historical failed smoke tests
@@ -203,11 +231,11 @@ export function registerReviewCommand(program: Command): void {
               isOpen: opts.openOnly ? true : undefined,
             });
 
-            const tierName: ReviewTier = (opts.tier as ReviewTier) || "complex";
-            const tierConfig = DEFAULT_FEATHERLESS_TIERS[tierName] || DEFAULT_FEATHERLESS_TIERS.complex;
+            const tierName: ReviewTier = runOpts.tier ?? "complex";
+            const tierConfig = DEFAULT_FEATHERLESS_TIERS[tierName];
 
-            const maxTokens = opts.maxTokens ? parseInt(opts.maxTokens, 10) : tierConfig.maxOutputTokens;
-            const maxJobsCap = opts.maxJobs ? parseInt(opts.maxJobs, 10) : queuedJobs.length;
+            const maxTokens = runOpts.maxTokens ?? tierConfig.maxOutputTokens;
+            const maxJobsCap = runOpts.maxJobs ?? queuedJobs.length;
             const willProcessCount = Math.min(maxJobsCap, queuedJobs.length);
 
             if (opts.json) {
@@ -259,25 +287,20 @@ export function registerReviewCommand(program: Command): void {
           }
 
           // Override tier/model/token budget if specified via flags
-          if (opts.tier) {
-            const requestedTier = opts.tier as ReviewTier;
+          if (runOpts.tier) {
+            const requestedTier = runOpts.tier;
             const tierConfig = DEFAULT_FEATHERLESS_TIERS[requestedTier];
-            if (!tierConfig) {
-              console.error(chalk.red(`Invalid tier '${opts.tier}'. Must be light, intermediate, or complex.`));
-              process.exitCode = 1;
-              return;
-            }
             profiles = profiles.map((p) => ({
               ...p,
               tier: requestedTier,
               model: opts.model || tierConfig.modelId,
-              outputTokens: opts.maxTokens ? parseInt(opts.maxTokens, 10) : tierConfig.maxOutputTokens,
+              outputTokens: runOpts.maxTokens ?? tierConfig.maxOutputTokens,
             }));
-          } else if (opts.model || opts.maxTokens) {
+          } else if (opts.model || runOpts.maxTokens !== undefined) {
             profiles = profiles.map((p) => ({
               ...p,
               model: opts.model || p.model,
-              outputTokens: opts.maxTokens ? parseInt(opts.maxTokens, 10) : p.outputTokens,
+              outputTokens: runOpts.maxTokens ?? p.outputTokens,
             }));
           }
 
@@ -327,9 +350,13 @@ export function registerReviewCommand(program: Command): void {
           }
 
           // Bounded smoke test safety banner
-          const maxJobs = opts.maxJobs ? parseInt(opts.maxJobs, 10) : undefined;
-          if (maxJobs) {
-            console.log(chalk.yellow(`⚠ Bounded run: max ${maxJobs} jobs. This is a SMOKE TEST mode.`));
+          const maxJobs = runOpts.maxJobs;
+          if (maxJobs !== undefined) {
+            console.log(
+              chalk.yellow(
+                `⚠ Bounded run: at most ${maxJobs} review call(s), failures and retries included. This is a SMOKE TEST mode.`,
+              ),
+            );
           } else if (process.stdout.isTTY) {
             console.warn(chalk.yellow("⚠ No --max-jobs limit set. Processing queued items."));
           }
@@ -361,11 +388,65 @@ export function registerReviewCommand(program: Command): void {
       }
 
       // 3. Fallback to single item or top-N review using VectorStore
+      rejectUnsupported(
+        "this review path",
+        "they are only implemented for --queue-db runs",
+        presentFlags(opts, V4_QUEUE_ONLY),
+      );
+      if (opts.top && opts.show) throw new Error("--top and --show cannot be combined");
+      if (numberArg && (opts.top || opts.show)) {
+        throw new Error(`A PR/issue number cannot be combined with ${opts.top ? "--top" : "--show"}`);
+      }
+      if (opts.deep && (opts.top || opts.show)) {
+        throw new Error("--deep only applies to a single PR/issue review, not --top or --show");
+      }
+
       const config = loadConfig();
       const env = loadEnvConfig();
       const repoStr = opts.repo || config.repo || getRepos(config)[0];
       const { owner, repo } = parseRepo(repoStr);
       const repoFull = `${owner}/${repo}`;
+
+      // Dry run stops before the GitHub client, embedder or store exist: nothing
+      // below this point is reached, so no provider call can be made.
+      if (opts.dryRun) {
+        if (!opts.top && !opts.show && !numberArg) {
+          console.error(chalk.red("Provide a PR/issue number, --top N for batch, or --show N for history"));
+          process.exit(1);
+        }
+        const itemType = opts.type === "issue" ? "issue" : "pr";
+        const plan = opts.show
+          ? { dryRun: true, action: "show", repo: repoFull, number: parseInt(opts.show, 10), llmCalls: 0 }
+          : {
+              dryRun: true,
+              action: opts.top ? "review-top" : "review",
+              repo: repoFull,
+              ...(opts.top ? { top: parseInt(opts.top, 10) || 5 } : { number: parseInt(numberArg as string, 10) }),
+              itemType,
+              deep: Boolean(opts.deep),
+              provider: env.LLM_PROVIDER,
+              model: opts.model || env.LLM_MODEL,
+              llmCalls: 0,
+            };
+        if (opts.json) {
+          console.log(JSON.stringify(plan, null, 2));
+        } else {
+          console.log(chalk.bold("\n--- Review Dry-Run ---"));
+          if (opts.show) {
+            console.log(`  Would show the saved review for #${opts.show} in ${repoFull}.`);
+          } else if (opts.top) {
+            console.log(
+              `  Would review the ${parseInt(opts.top, 10) || 5} most recently updated ${itemType}s in ${repoFull} with ${env.LLM_PROVIDER}/${opts.model || env.LLM_MODEL}.`,
+            );
+          } else {
+            console.log(
+              `  Would ${opts.deep ? "deep-" : ""}review ${itemType} #${numberArg} in ${repoFull} with ${env.LLM_PROVIDER}/${opts.model || env.LLM_MODEL}.`,
+            );
+          }
+          console.log("  Zero LLM calls made. GitHub and the local store were not contacted.\n");
+        }
+        return;
+      }
 
       const github = assertReadOnlyGitHubClient(new GitHubClient(env.GITHUB_TOKEN, owner, repo));
       const embedder = await createEmbeddingProvider({
@@ -564,4 +645,96 @@ export function registerReviewCommand(program: Command): void {
         store.close();
       }
     });
+}
+
+type ReviewOpts = Record<string, unknown>;
+
+/** Flags only the --queue-db path implements. */
+const V4_QUEUE_ONLY: Array<[string, string]> = [
+  ["maxJobs", "--max-jobs"],
+  ["tier", "--tier"],
+  ["maxTokens", "--max-tokens"],
+  ["prsOnly", "--prs-only"],
+  ["issuesOnly", "--issues-only"],
+  ["openOnly", "--open-only"],
+  ["accountStats", "--account-stats"],
+  ["verifyModels", "--verify-models"],
+  ["quarantineSmokeTest", "--quarantine-smoke-test"],
+  ["resume", "--resume"],
+];
+
+/** Flags of the single-item / --top / --show path that the queue path would ignore. */
+const QUEUE_UNSUPPORTED: Array<[string, string]> = [
+  ["top", "--top"],
+  ["show", "--show"],
+  ["deep", "--deep"],
+  ["repo", "--repo"],
+];
+
+const VERIFY_ACCOUNTS_UNSUPPORTED: Array<[string, string]> = [
+  ["queueDb", "--queue-db"],
+  ["model", "--model"],
+  ...QUEUE_UNSUPPORTED,
+  ...V4_QUEUE_ONLY,
+];
+
+function presentFlags(opts: ReviewOpts, flags: Array<[string, string]>): string[] {
+  return flags.filter(([key]) => opts[key] !== undefined && opts[key] !== false).map(([, flag]) => flag);
+}
+
+function rejectUnsupported(path: string, why: string, flags: string[]): void {
+  if (flags.length === 0) return;
+  if (path === "this review path") {
+    throw new Error(`${flags.join(", ")} require --queue-db: ${why}. Nothing was run.`);
+  }
+  throw new Error(`${path} cannot be combined with ${flags.join(", ")}: ${why}. Nothing was run.`);
+}
+
+function parsePositiveIntFlag(flag: string, raw: unknown): number | undefined {
+  if (raw === undefined) return undefined;
+  const text = String(raw).trim();
+  const value = Number(text);
+  if (!/^[1-9]\d*$/.test(text) || !Number.isSafeInteger(value)) {
+    throw new Error(`${flag} must be a positive integer (got ${JSON.stringify(String(raw))})`);
+  }
+  return value;
+}
+
+function parseV4RunOptions(opts: ReviewOpts): { maxJobs?: number; maxTokens?: number; tier?: ReviewTier } {
+  const maxJobs = parsePositiveIntFlag("--max-jobs", opts.maxJobs);
+  const maxTokens = parsePositiveIntFlag("--max-tokens", opts.maxTokens);
+  let tier: ReviewTier | undefined;
+  if (opts.tier !== undefined) {
+    if (!Object.hasOwn(DEFAULT_FEATHERLESS_TIERS, String(opts.tier))) {
+      throw new Error(
+        `--tier must be one of ${Object.keys(DEFAULT_FEATHERLESS_TIERS).join(", ")} (got ${JSON.stringify(String(opts.tier))})`,
+      );
+    }
+    tier = opts.tier as ReviewTier;
+  }
+  return { maxJobs, maxTokens, tier };
+}
+
+/** --verify-accounts --dry-run: list what would be probed, without sending a probe. */
+function printAccountsDryRun(profiles: ReviewAccountProfile[], json: boolean): void {
+  const accounts = profiles.map((p) => {
+    const cred = resolveAccountCredential(p);
+    return {
+      accountId: p.accountId,
+      provider: p.provider,
+      model: p.model,
+      enabled: p.enabled !== false,
+      credentialPresent: Boolean(cred),
+      keyFingerprint: cred?.keyFingerprint ?? "unknown",
+    };
+  });
+  if (json) {
+    console.log(JSON.stringify({ dryRun: true, probesSent: 0, accounts }, null, 2));
+    return;
+  }
+  console.log(chalk.bold(`Account verification dry-run (${accounts.length} configured, no probes sent):`));
+  for (const a of accounts) {
+    const state = !a.enabled ? "disabled" : a.credentialPresent ? "would probe" : "missing credential";
+    console.log(`  - ${a.accountId} [${a.provider}/${a.model}] key_sha256=${a.keyFingerprint}: ${state}`);
+  }
 }
