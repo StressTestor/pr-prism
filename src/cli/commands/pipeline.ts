@@ -546,6 +546,7 @@ export function registerPipelineCommand(program: Command): void {
                   promptSchemaVersion: DEEP_REVIEW_PROMPT_VERSION,
                   payload: {
                     tier,
+                    isOpen: fullItem.state.toLowerCase() === "open",
                     actionGroup: entry.actionGroup,
                     priorityBand: entry.priorityBand,
                     actionSignal: entry.actionSignal,

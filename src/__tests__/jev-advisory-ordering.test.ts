@@ -295,6 +295,32 @@ describe("review-queue seeding ignores Jev unless --jev-routing is passed", () =
     expect(planOrder(planA)).toEqual(planOrder(planB));
   });
 
+  function seededOpenFlags(f: JevCliFixture): Array<boolean | undefined> {
+    const queue = new DurableReviewQueue(f.queueDbPath);
+    try {
+      return queue.listJobs().map((j) => JSON.parse(j.payload_json ?? "{}").isOpen);
+    } finally {
+      queue.close();
+    }
+  }
+
+  // --open-only filters on payload.isOpen; a seeder that omits it makes the filter select nothing.
+  for (const sub of ["plan", "run"] as const) {
+    it(`housekeeping ${sub} --seed-queue records isOpen on every seeded job`, async () => {
+      await runHousekeeping(withJev, sub, ["--jev-routing"]);
+      const flags = seededOpenFlags(withJev);
+      expect(flags.length).toBeGreaterThan(0);
+      expect(flags.every((f) => f === true)).toBe(true);
+    });
+  }
+
+  it("pipeline run stage 7 records isOpen on every seeded job", async () => {
+    await runPipelineStage7(withJev, ["--jev-routing"]);
+    const flags = seededOpenFlags(withJev);
+    expect(flags.length).toBeGreaterThan(0);
+    expect(flags.every((f) => f === true)).toBe(true);
+  });
+
   it("positive control: pipeline run stage 7 with --jev-routing seeds from Jev routing", async () => {
     await runPipelineStage7(withJev, ["--jev-routing"]);
     expect(seededJobs(withJev).map((j) => j.number)).toEqual([1, 2, 3, 4]);
