@@ -229,6 +229,21 @@ export function registerReviewCommand(program: Command): void {
             return;
           }
 
+          // Queue seeding (pipeline/housekeeping) does not record isOpen, so --open-only
+          // can legitimately match nothing. Say so rather than exit quietly having done nothing.
+          if (opts.openOnly) {
+            const itemType = opts.prsOnly ? "pr" : opts.issuesOnly ? "issue" : undefined;
+            const matching = queue.countClaimableJobs({ itemType, openOnly: true });
+            const candidates = queue.countClaimableJobs({ itemType });
+            if (matching === 0 && candidates > 0) {
+              console.error(
+                chalk.yellow(
+                  `⚠ --open-only matches 0 of ${candidates} queued job(s): none of their payloads record isOpen: true. Nothing will be reviewed.`,
+                ),
+              );
+            }
+          }
+
           // 2d. Dry run inspection
           if (opts.dryRun) {
             const filterType = opts.prsOnly ? "pr" : opts.issuesOnly ? "issue" : undefined;

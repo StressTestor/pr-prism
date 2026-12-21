@@ -335,3 +335,25 @@ describe("queue --dry-run leaves the database alone", () => {
     expect(text).toMatch(/read-only/i);
   });
 });
+
+describe("--open-only on a queue whose payloads never record isOpen", () => {
+  it("warns that nothing matches instead of silently doing nothing", async () => {
+    const file = join(dir, "q.sqlite");
+    const queue = new DurableReviewQueue(file);
+    queue.enqueueJob({
+      repo: "o/r",
+      itemType: "pr",
+      itemNumber: 1,
+      title: "PR 1",
+      priorityBand: "P2_MODERATE",
+      priorityScore: 1,
+      inputFingerprint: "fp-1",
+      promptSchemaVersion: "v1",
+      payload: { tier: "complex", actionGroup: "INTERMEDIATE_REVIEW" },
+    });
+    queue.close();
+    await run("--queue-db", file, "--dry-run", "--open-only");
+    expect(logs.join("\n")).toMatch(/--open-only matches 0 of 1 queued job/);
+    expectNoProviderCalls();
+  });
+});
