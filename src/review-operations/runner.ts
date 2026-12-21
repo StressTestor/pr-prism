@@ -195,9 +195,13 @@ export async function runOperations(opts: {
   store.recover(repo, kind);
   const budgetLeft = () =>
     (store.db.prepare("SELECT budget-spent n FROM v5_runs WHERE id=?").get(runId) as { n: number }).n > 0;
+  // Item numbers no worker should claim again during this run (transient failure or stale evidence).
+  const excluded = new Set<number>();
   async function valid(job: Job): Promise<boolean> {
     const fresh = await source.get(repo, kind, job.number);
     if (fresh.state !== "open" || fingerprint(fresh) !== job.fingerprint) {
+      // Refreshed evidence waits for the next run; re-claiming it now could loop on flapping evidence.
+      excluded.add(job.number);
       store.put(fresh);
       store.set(
         job.id,
@@ -208,8 +212,6 @@ export async function runOperations(opts: {
     }
     return true;
   }
-  // Item numbers no worker should claim again during this run (e.g. after a transient failure).
-  const excluded = new Set<number>();
   // Set on a GitHub cooldown: every evidence read would fail until it ends, so stop claiming.
   let githubCooldown = false;
   const worker = async (account: Account) => {
@@ -293,6 +295,10 @@ export async function runOperations(opts: {
               coverage: plan.map(({ text: _text, ...b }) => b),
               limitations: problems,
               attempts: store.db.prepare("SELECT * FROM v5_attempts WHERE job=?").all(job.id),
+              // Completed batches from an earlier evidence version of this item with identical content.
+              reusedCheckpoints: plan
+                .map((b) => store.checkpoint(job.id, modelId, b.hash))
+                .filter((a) => a && a.job !== job.id),
               unverified: true,
             };
             exportDraft(output, job, manifest);
@@ -360,14 +366,10 @@ export async function runOperations(opts: {
         if (store.release(job.id, owner)) leaseLost = true;
       }
       if (leaseLost) break;
-      // A coverage limitation needs human evidence, not another paid review.
+      // Budget/account stops end this worker. A coverage limitation needs human evidence, and a
+      // stale or externally resolved item is excluded for this run, so the worker moves on.
       const state = store.jobs(repo, kind).find((j) => j.id === job.id);
-      if (
-        (state?.state === "partial" && state.reason !== "coverage_limitations") ||
-        state?.state === "stale" ||
-        state?.state === "externally_resolved"
-      )
-        break;
+      if (state?.state === "partial" && state.reason !== "coverage_limitations") break;
     }
   };
   // allSettled: one worker's failure must not return control (and let the caller close the

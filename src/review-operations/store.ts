@@ -385,12 +385,22 @@ export class OperationsStore {
       })
       .immediate();
   }
-  checkpoint(job: string, model: string, batchHash: string) {
+  // A completed batch is reusable by any evidence version of the same item when the model saw the
+  // same input: identical batch text/path/offset (batch_hash) and the same head/base it was sent with.
+  // Job ids change with every fingerprint change (CI status, new comments), so keying on the job
+  // alone discarded paid batches whose content never changed. The final result is still gated on
+  // the current job's fingerprint by the runner.
+  checkpoint(job: string, model: string, batchHash: string): { id: string; job: string } | undefined {
     return this.db
       .prepare(
-        "SELECT * FROM v5_attempts WHERE job=? AND model=? AND batch_hash=? AND state='completed' ORDER BY started LIMIT 1",
+        `SELECT a.* FROM v5_attempts a JOIN v5_jobs src ON src.id=a.job JOIN v5_jobs cur ON cur.id=?
+         WHERE src.repo=cur.repo AND src.kind=cur.kind AND src.number=cur.number
+           AND json_extract(src.evidence,'$.head') IS json_extract(cur.evidence,'$.head')
+           AND json_extract(src.evidence,'$.base') IS json_extract(cur.evidence,'$.base')
+           AND a.model=? AND a.batch_hash=? AND a.state='completed'
+         ORDER BY a.job=cur.id DESC, a.started LIMIT 1`,
       )
-      .get(job, model, batchHash);
+      .get(job, model, batchHash) as { id: string; job: string } | undefined;
   }
   snapshot(repo: string, kind: Kind) {
     return this.db.transaction(() => this.snapshotData(repo, kind)).deferred();
@@ -421,14 +431,19 @@ export class OperationsStore {
         j.state === "active" ||
         (j.state === "partial" && (RESUMABLE_PARTIAL_REASONS as readonly string[]).includes(j.reason ?? "")),
     );
-    const minimumBatches = known.reduce(
-      (n, j) =>
-        n +
-        batches(JSON.parse(j.evidence)).filter(
-          (b) => !attempts.some((a) => a.job === j.id && a.batch_hash === b.hash && a.state === "completed"),
-        ).length,
-      0,
+    // Mirrors checkpoint(): completed batches count for every version of the item with the same head/base.
+    const contentKey = (j: Job, batchHash: string) => {
+      const e: Evidence = JSON.parse(j.evidence);
+      return JSON.stringify([j.number, e.head ?? null, e.base ?? null, batchHash]);
+    };
+    const jobById = new Map(jobs.map((j) => [j.id, j]));
+    const reviewed = new Set(
+      attempts
+        .filter((a) => a.state === "completed" && jobById.has(a.job))
+        .map((a) => contentKey(jobById.get(a.job)!, a.batch_hash)),
     );
+    const unreviewed = (j: Job) => batches(JSON.parse(j.evidence)).filter((b) => !reviewed.has(contentKey(j, b.hash)));
+    const minimumBatches = known.reduce((n, j) => n + unreviewed(j).length, 0);
     const historicalStale = jobs.filter((j) => j.state === "stale").length;
     const timings = attempts.filter((a) => a.state === "completed" && a.latency > 0);
 
@@ -452,11 +467,7 @@ export class OperationsStore {
         ? (Math.max(...recent.map((a) => a.finished)) - Math.min(...recent.map((a) => a.started))) / 1000
         : 0;
     const charRate = duration > 0 ? recent.reduce((n, a) => n + batchLength(a), 0) / duration : 0;
-    const remaining = known.flatMap((j) =>
-      batches(JSON.parse(j.evidence)).filter(
-        (b) => !attempts.some((a) => a.job === j.id && a.batch_hash === b.hash && a.state === "completed"),
-      ),
-    );
+    const remaining = known.flatMap(unreviewed);
     const inventoryKnown = current.filter((j) => {
       const e: Evidence = JSON.parse(j.evidence);
       return e.state === "open" && e.inventoryOnly;

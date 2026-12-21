@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -316,5 +316,94 @@ describe("Transient failure retry", () => {
     await run(store, dir, source, ok, { signal: controller.signal });
     expect(jobsOf(store)[0]).toMatchObject({ state: "paused", reason: "cancelled" });
     expect(store.recover(repo, "pr").resumed).toBe(1);
+  });
+});
+
+describe("Checkpoint reuse across evidence versions", () => {
+  const big = (ci: string, extra: Partial<Evidence> = {}) =>
+    evidence(1, { body: "B".repeat(30000), events: [{ event: "CI_changed", state: ci }], ...extra });
+
+  it("reuses paid batches whose reviewed content did not change after a CI flip", async () => {
+    const { store, dir } = setup();
+    expect(batches(big("pending"))).toHaveLength(3);
+    store.put(big("pending"));
+    let ci = "pending";
+    let calls = 0;
+    const model: Model = async () => {
+      calls++;
+      ci = "success";
+      return { value: answer };
+    };
+    await run(
+      store,
+      dir,
+      sourceOf(() => big(ci)),
+      model,
+    );
+    expect(calls).toBe(1);
+    // Only the batch containing the CI event changed; the body prefix and the file are unchanged.
+    expect(store.snapshot(repo, "pr").estimatedMinimumEvidenceBatches).toBe(2);
+    await run(
+      store,
+      dir,
+      sourceOf(() => big(ci)),
+      model,
+      { runId: "second" },
+    );
+    expect(calls).toBe(3);
+    expect(store.snapshot(repo, "pr").counts.completed_current).toBe(1);
+    const manifest = JSON.parse(
+      readFileSync(join(dir, "drafts", readdirSync(join(dir, "drafts")).find((f) => f.endsWith(".json"))!), "utf8"),
+    );
+    expect(manifest.reusedCheckpoints).toHaveLength(1);
+    expect(manifest.attempts).toHaveLength(2);
+  });
+
+  it("does not reuse checkpoints across a head change", async () => {
+    const { store, dir } = setup();
+    store.put(big("pending"));
+    let head = "head1";
+    let calls = 0;
+    const model: Model = async () => {
+      calls++;
+      head = "head2";
+      return { value: answer };
+    };
+    await run(
+      store,
+      dir,
+      sourceOf(() => big("pending", { head })),
+      model,
+    );
+    expect(calls).toBe(1);
+    await run(
+      store,
+      dir,
+      sourceOf(() => big("pending", { head })),
+      model,
+      { runId: "second" },
+    );
+    expect(calls).toBe(4);
+  });
+
+  it("keeps reviewing other items after one goes stale", async () => {
+    const { store, dir } = setup();
+    store.put(evidence(1));
+    store.put(evidence(2));
+    let calls = 0;
+    const source = sourceOf((n) => (n === 1 ? evidence(1, { body: "edited" }) : evidence(n)));
+    await run(store, dir, source, async () => {
+      calls++;
+      return { value: answer };
+    });
+    // Item 2 is reviewed in the same run; refreshed item 1 waits for the next run.
+    expect(calls).toBe(perItem);
+    expect(jobsOf(store).find((j) => j.number === 2)).toMatchObject({ state: "completed_current" });
+    expect(
+      jobsOf(store)
+        .filter((j) => j.number === 1)
+        .map((j) => j.state)
+        .sort(),
+    ).toEqual(["pending", "stale"]);
   });
 });
