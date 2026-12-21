@@ -17,6 +17,7 @@ import {
   JEV_FIRST_CATEGORIES,
   JEV_FIRST_QUESTIONS,
   JEV_FIRST_SCHEMA_VERSION,
+  JEV_MAX_BODY_CHARS,
   type JevFirstDecisionRecord,
   resolveTypeSafeApiKey,
 } from "../decisions/triage-v2.js";
@@ -724,5 +725,19 @@ describe("Stage A — Jev-First Triage v2 & Safety Gates", () => {
       // Calibration buckets
       expect(metrics.calibrationBuckets.length).toBeGreaterThan(0);
     });
+  });
+});
+
+describe("composeJevFirstDecisionRecord truncation fallback", () => {
+  it("flags a body longer than the Jev limit when the caller passes no truncation context", () => {
+    const item = createMockItem({ body: "w".repeat(JEV_MAX_BODY_CHARS + 6000) });
+    const record = composeJevFirstDecisionRecord(item, createBenignAnswers(), createMockProvenance());
+    expect(record.item.isInputTruncated).toBe(true);
+  });
+
+  it("does not flag a body within the Jev limit when the caller passes no truncation context", () => {
+    const item = createMockItem({ body: "w".repeat(1000) });
+    const record = composeJevFirstDecisionRecord(item, createBenignAnswers(), createMockProvenance());
+    expect(record.item.isInputTruncated).toBe(false);
   });
 });

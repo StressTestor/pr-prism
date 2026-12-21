@@ -572,7 +572,9 @@ export function composeJevFirstDecisionRecord(
   const rawBody = item.body || "";
   const fullBodyLength = context.fullBodyLength ?? rawBody.length;
   const effectiveBodyLength = context.effectiveBodyLength ?? rawBody.length;
-  const isInputTruncated = context.isInputTruncated ?? fullBodyLength > effectiveBodyLength;
+  // Without caller context, assume the body would be cut at the Jev limit.
+  const isInputTruncated =
+    context.isInputTruncated ?? fullBodyLength > Math.min(effectiveBodyLength, JEV_MAX_BODY_CHARS);
   const thresholds: JevFirstRoutingThresholds = {
     ...DEFAULT_JEV_FIRST_THRESHOLDS,
     ...context.thresholds,
