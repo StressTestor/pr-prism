@@ -44,8 +44,8 @@ All five task tracks delivered on `feat/v4-jev-housekeeping`. The new `src/house
 
 ## Task A — Candidate Relationship Discovery
 
-**File:** [`src/housekeeping/relationship-discovery.ts`](file:///home/alteixeira20/Projects/pr-prism-v4-jev-housekeeping/src/housekeeping/relationship-discovery.ts)
-**Tests:** [`src/__tests__/housekeeping-relationship-discovery.test.ts`](file:///home/alteixeira20/Projects/pr-prism-v4-jev-housekeeping/src/__tests__/housekeeping-relationship-discovery.test.ts) — **14 tests**
+**File:** [`src/housekeeping/relationship-discovery.ts`](../../../src/housekeeping/relationship-discovery.ts)
+**Tests:** [`src/__tests__/housekeeping-relationship-discovery.test.ts`](../../../src/__tests__/housekeeping-relationship-discovery.test.ts) — **14 tests**
 
 ### Relationship types discovered
 
@@ -82,8 +82,8 @@ All five task tracks delivered on `feat/v4-jev-housekeeping`. The new `src/house
 
 ## Task B — Jev Typed Resolution Questions
 
-**File:** [`src/housekeeping/resolution-questions.ts`](file:///home/alteixeira20/Projects/pr-prism-v4-jev-housekeeping/src/housekeeping/resolution-questions.ts)
-**Tests:** [`src/__tests__/housekeeping-resolution-questions.test.ts`](file:///home/alteixeira20/Projects/pr-prism-v4-jev-housekeeping/src/__tests__/housekeeping-resolution-questions.test.ts) — **25 tests**
+**File:** [`src/housekeeping/resolution-questions.ts`](../../../src/housekeeping/resolution-questions.ts)
+**Tests:** [`src/__tests__/housekeeping-resolution-questions.test.ts`](../../../src/__tests__/housekeeping-resolution-questions.test.ts) — **25 tests**
 
 ### 9 decomposed resolution questions (extending existing 14 triage questions)
 
@@ -119,8 +119,8 @@ All five task tracks delivered on `feat/v4-jev-housekeeping`. The new `src/house
 
 ## Task C — Evidence-Based Closure Verification
 
-**File:** [`src/housekeeping/closure-verification.ts`](file:///home/alteixeira20/Projects/pr-prism-v4-jev-housekeeping/src/housekeeping/closure-verification.ts)
-**Tests:** [`src/__tests__/housekeeping-closure-verification.test.ts`](file:///home/alteixeira20/Projects/pr-prism-v4-jev-housekeeping/src/__tests__/housekeeping-closure-verification.test.ts) — **20 tests**
+**File:** [`src/housekeeping/closure-verification.ts`](../../../src/housekeeping/closure-verification.ts)
+**Tests:** [`src/__tests__/housekeeping-closure-verification.test.ts`](../../../src/__tests__/housekeeping-closure-verification.test.ts) — **20 tests**
 
 ### 6-tier evidence classification
 
@@ -162,8 +162,8 @@ interface ClosureCandidateExport {
 
 ## Task D — Priority Calibration
 
-**File:** [`src/housekeeping/priority-calibration.ts`](file:///home/alteixeira20/Projects/pr-prism-v4-jev-housekeeping/src/housekeeping/priority-calibration.ts)
-**Tests:** [`src/__tests__/housekeeping-priority-calibration.test.ts`](file:///home/alteixeira20/Projects/pr-prism-v4-jev-housekeeping/src/__tests__/housekeeping-priority-calibration.test.ts) — **18 tests**
+**File:** [`src/housekeeping/priority-calibration.ts`](../../../src/housekeeping/priority-calibration.ts)
+**Tests:** [`src/__tests__/housekeeping-priority-calibration.test.ts`](../../../src/__tests__/housekeeping-priority-calibration.test.ts) — **18 tests**
 
 ### Calibrated priority bands
 
@@ -219,8 +219,8 @@ The `originalBand` field is always preserved in `CalibratedPriorityRecord`. The 
 
 ## Task E — Efficient Routing and Triage Plan
 
-**File:** [`src/housekeeping/triage-plan.ts`](file:///home/alteixeira20/Projects/pr-prism-v4-jev-housekeeping/src/housekeeping/triage-plan.ts)
-**Tests:** [`src/__tests__/housekeeping-triage-plan.test.ts`](file:///home/alteixeira20/Projects/pr-prism-v4-jev-housekeeping/src/__tests__/housekeeping-triage-plan.test.ts) — **17 tests**
+**File:** [`src/housekeeping/triage-plan.ts`](../../../src/housekeeping/triage-plan.ts)
+**Tests:** [`src/__tests__/housekeeping-triage-plan.test.ts`](../../../src/__tests__/housekeeping-triage-plan.test.ts) — **17 tests**
 
 ### Priority ordering (reproduced in output)
 

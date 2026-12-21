@@ -27,7 +27,7 @@ The PR-Prism v4 Maintainer Workflow provides repository maintainers with a safe,
 
 ## 2. Maintainer Module Architecture
 
-The maintainer workflow is organized under [`src/maintainer/`](file:///home/alteixeira20/Projects/pr-prism-v4-maintainer-workflow/src/maintainer) and integrated into the Prism CLI under [`src/cli/commands/maintainer.ts`](file:///home/alteixeira20/Projects/pr-prism-v4-maintainer-workflow/src/cli/commands/maintainer.ts).
+The maintainer workflow is organized under [`src/maintainer/`](../../../src/maintainer) and integrated into the Prism CLI under [`src/cli/commands/maintainer.ts`](../../../src/cli/commands/maintainer.ts).
 
 ```
 src/maintainer/
@@ -58,7 +58,7 @@ flowchart TD
     Findings --> Drafts["drafts.ts\n(Deterministic Markdown Drafts)"]
     Findings --> Reports["reports.ts\n(Backlog / Priority / Duplicates)"]
     Drafts --> Actions["actions.ts\n(9-Checkpoint Safety Pipeline)"]
-    Actions --> Transports["transports.ts\n(Mock / DryRun / GitHub)"]
+    Actions --> Transports["github-transport.ts / mock-transport.ts"]
     Actions --> Audit["audit.ts\n(Append-only Audit Log)"]
 
     CLI["src/cli/commands/maintainer.ts"] --> Worklist
@@ -70,32 +70,32 @@ flowchart TD
 
 ### Module Responsibilities
 
-- [`src/maintainer/types.ts`](file:///home/alteixeira20/Projects/pr-prism-v4-maintainer-workflow/src/maintainer/types.ts):
-  Defines [`MaintainerItem`](file:///home/alteixeira20/Projects/pr-prism-v4-maintainer-workflow/src/maintainer/types.ts#L44), [`WorklistFilter`](file:///home/alteixeira20/Projects/pr-prism-v4-maintainer-workflow/src/maintainer/types.ts#L86), [`GroundedFact`](file:///home/alteixeira20/Projects/pr-prism-v4-maintainer-workflow/src/maintainer/types.ts#L18), [`AdvisorySignal`](file:///home/alteixeira20/Projects/pr-prism-v4-maintainer-workflow/src/maintainer/types.ts#L25), [`MaintainerAction`](file:///home/alteixeira20/Projects/pr-prism-v4-maintainer-workflow/src/maintainer/types.ts#L103), and [`PipelineValidation`](file:///home/alteixeira20/Projects/pr-prism-v4-maintainer-workflow/src/maintainer/types.ts#L125). Enforces strict typing across all workflow phases.
-- [`src/maintainer/worklist.ts`](file:///home/alteixeira20/Projects/pr-prism-v4-maintainer-workflow/src/maintainer/worklist.ts):
-  Implements [`getWorklist`](file:///home/alteixeira20/Projects/pr-prism-v4-maintainer-workflow/src/maintainer/worklist.ts#L22) and [`filterWorklist`](file:///home/alteixeira20/Projects/pr-prism-v4-maintainer-workflow/src/maintainer/worklist.ts#L48). Supports filtering by type (`pr` | `issue`), labels, date thresholds (`since`), assignee, author, technical domain, urgency tiers, closed incidents, and confirmed duplicates.
-- [`src/maintainer/adapters.ts`](file:///home/alteixeira20/Projects/pr-prism-v4-maintainer-workflow/src/maintainer/adapters.ts):
-  Converts raw database rows and review artifacts into unified [`MaintainerItem`](file:///home/alteixeira20/Projects/pr-prism-v4-maintainer-workflow/src/maintainer/types.ts#L44) records. Determines Jev record freshness (`fresh`, `stale`, or `none`) based on item modification timestamps.
-- [`src/maintainer/findings.ts`](file:///home/alteixeira20/Projects/pr-prism-v4-maintainer-workflow/src/maintainer/findings.ts):
-  Implements [`formatPrFinding`](file:///home/alteixeira20/Projects/pr-prism-v4-maintainer-workflow/src/maintainer/findings.ts#L25) and [`formatIssueFinding`](file:///home/alteixeira20/Projects/pr-prism-v4-maintainer-workflow/src/maintainer/findings.ts#L110). Splits all item attributes into source-backed facts and advisory signals. Extracts grounded model review findings and missing evidence checklists.
-- [`src/maintainer/drafts.ts`](file:///home/alteixeira20/Projects/pr-prism-v4-maintainer-workflow/src/maintainer/drafts.ts):
-  Generates deterministic response drafts ([`generateDuplicateClosureComment`](file:///home/alteixeira20/Projects/pr-prism-v4-maintainer-workflow/src/maintainer/drafts.ts#L55), [`generateSupersededClosureComment`](file:///home/alteixeira20/Projects/pr-prism-v4-maintainer-workflow/src/maintainer/drafts.ts#L95), [`generateMissingInfoRequest`](file:///home/alteixeira20/Projects/pr-prism-v4-maintainer-workflow/src/maintainer/drafts.ts#L129), [`generateMissingTestsRequest`](file:///home/alteixeira20/Projects/pr-prism-v4-maintainer-workflow/src/maintainer/drafts.ts#L171), [`generateChangeRequest`](file:///home/alteixeira20/Projects/pr-prism-v4-maintainer-workflow/src/maintainer/drafts.ts#L207), [`generateReviewSummary`](file:///home/alteixeira20/Projects/pr-prism-v4-maintainer-workflow/src/maintainer/drafts.ts#L250)). Every draft starts with [`DRAFT_DISCLAIMER`](file:///home/alteixeira20/Projects/pr-prism-v4-maintainer-workflow/src/maintainer/drafts.ts#L16) and identifies editable placeholders via [`extractEditableFields`](file:///home/alteixeira20/Projects/pr-prism-v4-maintainer-workflow/src/maintainer/drafts.ts#L39).
+- [`src/maintainer/types.ts`](../../../src/maintainer/types.ts):
+  Defines [`MaintainerItem`](../../../src/maintainer/types.ts#L44), [`WorklistFilter`](../../../src/maintainer/types.ts#L86), [`GroundedFact`](../../../src/maintainer/types.ts#L18), [`AdvisorySignal`](../../../src/maintainer/types.ts#L25), [`MaintainerAction`](../../../src/maintainer/types.ts#L103), and [`PipelineValidation`](../../../src/maintainer/types.ts#L125). Enforces strict typing across all workflow phases.
+- [`src/maintainer/worklist.ts`](../../../src/maintainer/worklist.ts):
+  Implements [`getWorklist`](../../../src/maintainer/worklist.ts#L22) and [`filterWorklist`](../../../src/maintainer/worklist.ts#L48). Supports filtering by type (`pr` | `issue`), labels, date thresholds (`since`), assignee, author, technical domain, urgency tiers, closed incidents, and confirmed duplicates.
+- [`src/maintainer/adapters/`](../../../src/maintainer/adapters/):
+  Converts raw database rows and review artifacts into unified [`MaintainerItem`](../../../src/maintainer/types.ts#L44) records. Determines Jev record freshness (`fresh`, `stale`, or `none`) based on item modification timestamps.
+- [`src/maintainer/findings.ts`](../../../src/maintainer/findings.ts):
+  Implements [`formatPrFinding`](../../../src/maintainer/findings.ts#L25) and [`formatIssueFinding`](../../../src/maintainer/findings.ts#L110). Splits all item attributes into source-backed facts and advisory signals. Extracts grounded model review findings and missing evidence checklists.
+- [`src/maintainer/drafts.ts`](../../../src/maintainer/drafts.ts):
+  Generates deterministic response drafts ([`generateDuplicateClosureComment`](../../../src/maintainer/drafts.ts#L55), [`generateSupersededClosureComment`](../../../src/maintainer/drafts.ts#L95), [`generateMissingInfoRequest`](../../../src/maintainer/drafts.ts#L129), [`generateMissingTestsRequest`](../../../src/maintainer/drafts.ts#L171), [`generateChangeRequest`](../../../src/maintainer/drafts.ts#L207), [`generateReviewSummary`](../../../src/maintainer/drafts.ts#L250)). Every draft starts with [`DRAFT_DISCLAIMER`](../../../src/maintainer/drafts.ts#L16) and identifies editable placeholders via [`extractEditableFields`](../../../src/maintainer/drafts.ts#L39).
 - `src/maintainer/actions.ts`:
   Prepares action plans (`prepareAction`), records checkpoint verification (`verifyCheckpoint`), and resolves the effective write mode (`resolvePreparedWriteMode`). The mode is apply only when the action was prepared in apply mode, all 9 checkpoints are verified and the plan requires a write; anything else, including a missing requested mode, resolves to dry-run.
 - `src/maintainer/pipeline.ts`:
   `MaintainerActionPipeline.execute` blocks unverified actions, rejects stale remote state, refuses a live write when the audit log is missing or not writable, dispatches to the transport, reads back the remote state and appends the audit record. A dry-run action is dispatched only to a transport that is itself dry-run (for preview); a live transport receives no write calls.
 - `src/maintainer/github-transport.ts` and `src/maintainer/mock-transport.ts`:
   `MaintainerGitHubTransport` has two implementations: `MockMaintainerTransport`, which records calls for tests, and `OctokitMaintainerTransport`, which routes every mutation through a `WriteGate` (dry-run unless constructed with `createWriteGate("apply")`). No CLI command constructs either transport.
-- [`src/maintainer/audit.ts`](file:///home/alteixeira20/Projects/pr-prism-v4-maintainer-workflow/src/maintainer/audit.ts):
+- [`src/maintainer/audit.ts`](../../../src/maintainer/audit.ts):
   Append-only structured JSON log tracking every executed or simulated maintainer action with operator identity, target PR/issue, payload, and status.
-- [`src/maintainer/reports.ts`](file:///home/alteixeira20/Projects/pr-prism-v4-maintainer-workflow/src/maintainer/reports.ts):
-  Generates deterministic, markdown and JSON summaries for maintainers ([`generateBacklogReport`](file:///home/alteixeira20/Projects/pr-prism-v4-maintainer-workflow/src/maintainer/reports.ts#L168), [`generatePriorityReport`](file:///home/alteixeira20/Projects/pr-prism-v4-maintainer-workflow/src/maintainer/reports.ts#L280), [`generateDuplicatesReport`](file:///home/alteixeira20/Projects/pr-prism-v4-maintainer-workflow/src/maintainer/reports.ts#L365), [`generateProgressReport`](file:///home/alteixeira20/Projects/pr-prism-v4-maintainer-workflow/src/maintainer/reports.ts#L400), [`generateBacklogJson`](file:///home/alteixeira20/Projects/pr-prism-v4-maintainer-workflow/src/maintainer/reports.ts#L83)).
+- [`src/maintainer/reports.ts`](../../../src/maintainer/reports.ts):
+  Generates deterministic, markdown and JSON summaries for maintainers ([`generateBacklogReport`](../../../src/maintainer/reports.ts#L168), [`generatePriorityReport`](../../../src/maintainer/reports.ts#L280), [`generateDuplicatesReport`](../../../src/maintainer/reports.ts#L365), [`generateProgressReport`](../../../src/maintainer/reports.ts#L400), [`generateBacklogJson`](../../../src/maintainer/reports.ts#L83)).
 
 ---
 
 ## 3. CLI Commands Reference
 
-Maintainer commands are grouped under the `prism maintainer` namespace in [`src/cli/commands/maintainer.ts`](file:///home/alteixeira20/Projects/pr-prism-v4-maintainer-workflow/src/cli/commands/maintainer.ts) and formatted via [`src/cli/formatting/maintainer.ts`](file:///home/alteixeira20/Projects/pr-prism-v4-maintainer-workflow/src/cli/formatting/maintainer.ts).
+Maintainer commands are grouped under the `prism maintainer` namespace in [`src/cli/commands/maintainer.ts`](../../../src/cli/commands/maintainer.ts) and formatted via [`src/cli/formatting/maintainer.ts`](../../../src/cli/formatting/maintainer.ts).
 
 ### 3.1 `prism maintainer worklist`
 List pending items in the triage worklist with multi-dimensional filtering.
@@ -162,7 +162,7 @@ prism maintainer report [options]
 
 ## 4. Safety Guarantees & Verification Pipeline
 
-Administrative operations on public repositories can cause irreparable disruption if executed without safety checks. PR-Prism v4 enforces a mandatory **9-Checkpoint Safety Pipeline** in [`src/maintainer/actions.ts`](file:///home/alteixeira20/Projects/pr-prism-v4-maintainer-workflow/src/maintainer/actions.ts#L66):
+Administrative operations on public repositories can cause irreparable disruption if executed without safety checks. PR-Prism v4 enforces a mandatory **9-Checkpoint Safety Pipeline** in [`src/maintainer/actions.ts`](../../../src/maintainer/actions.ts#L66):
 
 ```mermaid
 flowchart TD
@@ -201,7 +201,7 @@ flowchart TD
 
 ## 5. Sample Maintainer Report Excerpt
 
-Below is a verbatim excerpt generated by [`generateBacklogReport`](file:///home/alteixeira20/Projects/pr-prism-v4-maintainer-workflow/src/maintainer/reports.ts#L168) against [`src/maintainer/__fixtures__/items.json`](file:///home/alteixeira20/Projects/pr-prism-v4-maintainer-workflow/src/maintainer/__fixtures__/items.json):
+Below is a verbatim excerpt generated by [`generateBacklogReport`](../../../src/maintainer/reports.ts#L168) against [`src/maintainer/__fixtures__/items.json`](../../../src/maintainer/__fixtures__/items.json):
 
 ````markdown
 # Maintainer Backlog Report: odysseus-dev/odysseus
@@ -257,7 +257,7 @@ Below is a verbatim excerpt generated by [`generateBacklogReport`](file:///home/
 
 ## 6. Acceptance Test Matrix
 
-All 9 acceptance test scenarios in [`src/__tests__/maintainer-acceptance.test.ts`](file:///home/alteixeira20/Projects/pr-prism-v4-maintainer-workflow/src/__tests__/maintainer-acceptance.test.ts) pass unconditionally.
+All 9 acceptance test scenarios in [`src/__tests__/maintainer-acceptance.test.ts`](../../../src/__tests__/maintainer-acceptance.test.ts) pass unconditionally.
 
 | Scenario ID | Test Name | Invariants Verified | Status |
 |:---:|---|---|:---:|
@@ -280,15 +280,15 @@ Duration    7.03s (offline mode, 0 network calls)
 ```
 
 Maintainer-specific test breakdown:
-- [`src/__tests__/maintainer-acceptance.test.ts`](file:///home/alteixeira20/Projects/pr-prism-v4-maintainer-workflow/src/__tests__/maintainer-acceptance.test.ts): 9 tests
-- [`src/__tests__/maintainer-reports.test.ts`](file:///home/alteixeira20/Projects/pr-prism-v4-maintainer-workflow/src/__tests__/maintainer-reports.test.ts): 10 tests
-- [`src/__tests__/maintainer-actions.test.ts`](file:///home/alteixeira20/Projects/pr-prism-v4-maintainer-workflow/src/__tests__/maintainer-actions.test.ts): 10 tests
-- [`src/__tests__/maintainer-findings.test.ts`](file:///home/alteixeira20/Projects/pr-prism-v4-maintainer-workflow/src/__tests__/maintainer-findings.test.ts): 7 tests
-- [`src/__tests__/maintainer-worklist.test.ts`](file:///home/alteixeira20/Projects/pr-prism-v4-maintainer-workflow/src/__tests__/maintainer-worklist.test.ts): 12 tests
-- [`src/__tests__/maintainer-pipeline.test.ts`](file:///home/alteixeira20/Projects/pr-prism-v4-maintainer-workflow/src/__tests__/maintainer-pipeline.test.ts): 17 tests
-- [`src/__tests__/maintainer-cli.test.ts`](file:///home/alteixeira20/Projects/pr-prism-v4-maintainer-workflow/src/__tests__/maintainer-cli.test.ts): 12 tests
-- [`src/__tests__/maintainer.test.ts`](file:///home/alteixeira20/Projects/pr-prism-v4-maintainer-workflow/src/__tests__/maintainer.test.ts): 18 tests
-- [`src/__tests__/findings-and-drafts.test.ts`](file:///home/alteixeira20/Projects/pr-prism-v4-maintainer-workflow/src/__tests__/findings-and-drafts.test.ts): 16 tests
+- [`src/__tests__/maintainer-acceptance.test.ts`](../../../src/__tests__/maintainer-acceptance.test.ts): 9 tests
+- [`src/__tests__/maintainer-reports.test.ts`](../../../src/__tests__/maintainer-reports.test.ts): 10 tests
+- [`src/__tests__/maintainer-actions.test.ts`](../../../src/__tests__/maintainer-actions.test.ts): 10 tests
+- [`src/__tests__/maintainer-findings.test.ts`](../../../src/__tests__/maintainer-findings.test.ts): 7 tests
+- [`src/__tests__/maintainer-worklist.test.ts`](../../../src/__tests__/maintainer-worklist.test.ts): 12 tests
+- [`src/__tests__/maintainer-pipeline.test.ts`](../../../src/__tests__/maintainer-pipeline.test.ts): 17 tests
+- [`src/__tests__/maintainer-cli.test.ts`](../../../src/__tests__/maintainer-cli.test.ts): 12 tests
+- [`src/__tests__/maintainer.test.ts`](../../../src/__tests__/maintainer.test.ts): 18 tests
+- [`src/__tests__/findings-and-drafts.test.ts`](../../../src/__tests__/findings-and-drafts.test.ts): 16 tests
 
 **Total Maintainer-Focused Tests:** 111 tests passed.
 
@@ -297,13 +297,13 @@ Maintainer-specific test breakdown:
 ## 7. Integration Requirements
 
 1. **CLI Registration**:
-   Maintainer commands are wired into the root Commander program in [`src/cli/register-commands.ts`](file:///home/alteixeira20/Projects/pr-prism-v4-maintainer-workflow/src/cli/register-commands.ts) via `registerMaintainerCommand(program)`.
+   Maintainer commands are wired into the root Commander program in [`src/cli/register-commands.ts`](../../../src/cli/register-commands.ts) via `registerMaintainerCommand(program)`.
 2. **Jev Decision Store**:
    Integrates with `DecisionStore` in `src/decisions/` to load Jev classification, priority, and deep review records. Age comparisons determine if decisions need refresh before maintainer action.
 3. **SQLite Triage Store**:
    Reads hydrated items and duplicate clusters directly from `TriageStore` (`src/store/index.ts`).
 4. **Transport Compatibility**:
-   In production environments with a configured GitHub token, [`GitHubTransport`](file:///home/alteixeira20/Projects/pr-prism-v4-maintainer-workflow/src/maintainer/transports.ts#L150) bridges actions to Octokit or REST endpoints. In CI/CD or offline environments, [`MockTransport`](file:///home/alteixeira20/Projects/pr-prism-v4-maintainer-workflow/src/maintainer/transports.ts#L45) guarantees zero network leakage.
+   In production environments with a configured GitHub token, [`OctokitMaintainerTransport`](../../../src/maintainer/github-transport.ts) bridges actions to Octokit or REST endpoints. In CI/CD or offline environments, [`MockTransport`](../../../src/maintainer/transports.ts#L45) guarantees zero network leakage.
 
 ---
 
