@@ -89,4 +89,29 @@ describe("redactKeyShaped", () => {
   it("still redacts a long unseparated alphanumeric token", () => {
     expect(redactKeyShaped(`trace ${LONG_TOKEN} end`)).toBe("trace [REDACTED] end");
   });
+
+  // Diagnostics a provider puts in error text, built from hex fragments.
+  const HEX32 = "0123456789abcdef".repeat(2);
+
+  it.each([
+    ["an underscore request id", `Rate limit reached. Request ID: req_${HEX32}`],
+    ["a request_ id", `upstream failed, request_${HEX32}`],
+    ["a message id", `message msg_${HEX32} could not be completed`],
+    ["a trace id", `see trace_${HEX32} in logs`],
+    ["a sha256 digest", `artifact digest sha256:${"0f".repeat(32)} mismatch`],
+    ["a sha1 digest", `object sha1:${"0f".repeat(20)} missing`],
+    ["a max_token field", '{"error":"max_token=4096 exceeds the limit"}'],
+    ["a max_tokens field", '{"error":"max_tokens=4096 exceeds the limit"}'],
+  ])("keeps %s", (_label, text) => {
+    expect(redactKeyShaped(text)).toBe(text);
+  });
+
+  it("still redacts bare long hex with no identifying context (it could be a hex key)", () => {
+    expect(redactKeyShaped(`value ${"0f".repeat(32)} rejected`)).toBe("value [REDACTED] rejected");
+  });
+
+  it("still redacts credential-named fields", () => {
+    expect(redactKeyShaped("token: placeholder-value")).toBe("token: [REDACTED]");
+    expect(redactKeyShaped('{"access_token":"placeholder-value"}')).toBe('{"access_token":"[REDACTED]"}');
+  });
 });

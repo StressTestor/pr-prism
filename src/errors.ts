@@ -37,7 +37,8 @@ const KEY_SHAPED_PATTERNS: Array<[RegExp, string]> = [
   [/\b(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, "$1[REDACTED]"],
   // key=value / "key": "value" for credential-named fields
   [
-    /((?:api[_-]?key|apikey|access[_-]?token|token|secret|password|authorization)["']?\s*[:=]\s*["']?)(?!Bearer\b)[^\s"',;}&]+/gi,
+    // \b keeps substrings like max_token= from matching the bare token field.
+    /(\b(?:api[_-]?key|apikey|access[_-]?token|token|secret|password|authorization)["']?\s*[:=]\s*["']?)(?!Bearer\b)[^\s"',;}&]+/gi,
     "$1[REDACTED]",
   ],
   // vendor-prefixed keys: sk-, pk-, rk-, gh?_ , xox?-
@@ -45,8 +46,14 @@ const KEY_SHAPED_PATTERNS: Array<[RegExp, string]> = [
   [/\bgh[pousr]_[A-Za-z0-9]{16,}/g, "[REDACTED]"],
   [/\bxox[abprs]-[A-Za-z0-9-]{8,}/g, "[REDACTED]"],
   // long opaque tokens: 32+ unseparated alphanumerics mixing letters and digits.
-  // Hyphens are excluded so UUIDs and hyphenated model ids survive.
-  [/\b(?=[A-Za-z0-9_]*\d)(?=[A-Za-z0-9_]*[A-Za-z])[A-Za-z0-9_]{32,}\b/g, "[REDACTED]"],
+  // Hyphens are excluded so UUIDs and hyphenated model ids survive. Provider request,
+  // message and trace ids (req_/request_/msg_/trace_) and digests written as sha1: or
+  // sha256: are diagnostics, not credentials, so they survive too. Bare long hex with
+  // no such context is still redacted: it could be a hex api key.
+  [
+    /\b(?<!sha(?:1|256):)(?!(?:req|request|msg|trace)_)(?=[A-Za-z0-9_]*\d)(?=[A-Za-z0-9_]*[A-Za-z])[A-Za-z0-9_]{32,}\b/g,
+    "[REDACTED]",
+  ],
 ];
 
 /** Redact credential-shaped substrings from free text. */
