@@ -14,7 +14,7 @@ import {
   validateResult,
 } from "./contracts.js";
 import { coverageManifest, coverageProblems } from "./integrity.js";
-import type { Job, OperationsStore } from "./store.js";
+import { type Job, LeaseLostError, type OperationsStore } from "./store.js";
 
 export async function reconcile(store: OperationsStore, source: Source, repo: string, kind: Kind, now = Date.now()) {
   const started = new Date(now).toISOString();
@@ -193,113 +193,119 @@ export async function runOperations(opts: {
     }
     return true;
   }
-  await Promise.all(
-    accounts.map(async (account) => {
-      const owner = randomUUID();
-      while (!signal?.aborted && budgetLeft()) {
-        const job = store.claim(repo, kind, owner);
-        if (!job) break;
-        const heartbeat = setInterval(() => store.heartbeat(owner), 10000);
-        let attempt: string | undefined;
-        try {
-          const evidence: Evidence = JSON.parse(job.evidence);
-          if (evidence.inventoryOnly) {
-            const fresh = await source.get(repo, kind, job.number);
-            if (fresh.inventoryOnly) throw new Error("Full evidence required");
-            store.ownedSet(job.id, owner, "stale", "hydrated");
-            store.put(fresh);
-            continue;
+  const worker = async (account: Account) => {
+    const owner = randomUUID();
+    let leaseLost = false;
+    while (!leaseLost && !signal?.aborted && budgetLeft()) {
+      const job = store.claim(repo, kind, owner);
+      if (!job) break;
+      const heartbeat = setInterval(() => store.heartbeat(owner), 10000);
+      let attempt: string | undefined;
+      try {
+        const evidence: Evidence = JSON.parse(job.evidence);
+        if (evidence.inventoryOnly) {
+          const fresh = await source.get(repo, kind, job.number);
+          if (fresh.inventoryOnly) throw new Error("Full evidence required");
+          store.ownedSet(job.id, owner, "stale", "hydrated");
+          store.put(fresh);
+          continue;
+        }
+        if (coverageProblems(evidence).length) {
+          store.ownedSet(job.id, owner, "partial", "coverage_limitations");
+          continue;
+        }
+        const plan = batches(evidence);
+        const modelId = modelFingerprint(account);
+        let stopped = false;
+        for (const batch of plan) {
+          if (signal?.aborted) {
+            store.ownedSet(job.id, owner, "paused", "cancelled");
+            stopped = true;
+            break;
           }
-          if (coverageProblems(evidence).length) {
-            store.ownedSet(job.id, owner, "partial", "coverage_limitations");
-            continue;
+          if (store.checkpoint(job.id, modelId, batch.hash)) continue;
+          if (!(await valid(job))) {
+            stopped = true;
+            break;
           }
-          const plan = batches(evidence);
-          const modelId = modelFingerprint(account);
-          let stopped = false;
-          for (const batch of plan) {
-            if (signal?.aborted) {
-              store.ownedSet(job.id, owner, "paused", "cancelled");
-              stopped = true;
-              break;
-            }
-            if (store.checkpoint(job.id, modelId, batch.hash)) continue;
-            if (!(await valid(job))) {
-              stopped = true;
-              break;
-            }
-            if (signal?.aborted) {
-              store.ownedSet(job.id, owner, "paused", "cancelled");
-              stopped = true;
-              break;
-            }
-            attempt = store.reserve(
-              runId,
-              job,
-              account.id,
-              modelId,
-              batch.index,
-              batch.hash,
-              owner,
-              cap,
-              account.leaseKey ?? account.id,
-            );
-            if (!attempt) {
-              store.ownedSet(job.id, owner, "partial", budgetLeft() ? "account_or_worker_busy" : "budget_stop");
-              stopped = true;
-              break;
-            }
-            const result = await model(account, evidence, batch, signal);
-            const parsed = validateResult(result.value, batch);
-            store.finish(attempt, "completed", parsed, result.latencyMs, result.spend, owner);
-            attempt = undefined;
-            store.db.prepare("DELETE FROM v5_leases WHERE owner=?").run(owner);
+          if (signal?.aborted) {
+            store.ownedSet(job.id, owner, "paused", "cancelled");
+            stopped = true;
+            break;
           }
-          if (!stopped) {
-            if (await valid(job)) {
-              const problems = coverageProblems(evidence);
-              const state = problems.length ? "partial" : "completed_current";
-              const manifest = {
-                job: job.id,
-                stateAtExport: "pending_final_confirmation",
-                proposedCoverageState: state,
-                observedAt: new Date().toISOString(),
-                currentStatusSource: "v5_current and v5_jobs in operations database",
-                evidenceHash: job.fingerprint,
-                head: evidence.head,
-                base: evidence.base,
-                prompt: PROMPT,
-                model: modelId,
-                files: coverageManifest(evidence.files),
-                coverage: plan.map(({ text: _text, ...b }) => b),
-                limitations: problems,
-                attempts: store.db.prepare("SELECT * FROM v5_attempts WHERE job=?").all(job.id),
-                unverified: true,
-              };
-              exportDraft(output, job, manifest);
-              const required = plan.every((b) => store.checkpoint(job.id, modelId, b.hash));
-              if (!required) throw new Error("Incomplete durable batch manifest");
-              if (await valid(job))
-                store.ownedSet(job.id, owner, state, problems.length ? "coverage_limitations" : null);
-            }
-          }
-        } catch (error) {
-          const retryAt = (error as { retryAt?: number }).retryAt;
-          if (retryAt)
-            store.sync(repo, kind, {
-              ...store.syncState(repo, kind),
-              reliable: false,
-              retryAt,
-              error: error instanceof Error ? error.message : "GitHub cooldown",
-            });
-          const uncertain = Boolean(
-            attempt &&
-              (signal?.aborted ||
-                (error instanceof Error &&
-                  (/AbortError|TimeoutError|TypeError/.test(error.name) ||
-                    /timeout|aborted|network|fetch failed/i.test(error.message)))),
+          attempt = store.reserve(
+            runId,
+            job,
+            account.id,
+            modelId,
+            batch.index,
+            batch.hash,
+            owner,
+            cap,
+            account.leaseKey ?? account.id,
           );
-          if (attempt)
+          if (!attempt) {
+            store.ownedSet(job.id, owner, "partial", budgetLeft() ? "account_or_worker_busy" : "budget_stop");
+            stopped = true;
+            break;
+          }
+          const result = await model(account, evidence, batch, signal);
+          const parsed = validateResult(result.value, batch);
+          store.finish(attempt, "completed", parsed, result.latencyMs, result.spend, owner);
+          attempt = undefined;
+          store.db.prepare("DELETE FROM v5_leases WHERE owner=?").run(owner);
+        }
+        if (!stopped) {
+          if (await valid(job)) {
+            const problems = coverageProblems(evidence);
+            const state = problems.length ? "partial" : "completed_current";
+            const manifest = {
+              job: job.id,
+              stateAtExport: "pending_final_confirmation",
+              proposedCoverageState: state,
+              observedAt: new Date().toISOString(),
+              currentStatusSource: "v5_current and v5_jobs in operations database",
+              evidenceHash: job.fingerprint,
+              head: evidence.head,
+              base: evidence.base,
+              prompt: PROMPT,
+              model: modelId,
+              files: coverageManifest(evidence.files),
+              coverage: plan.map(({ text: _text, ...b }) => b),
+              limitations: problems,
+              attempts: store.db.prepare("SELECT * FROM v5_attempts WHERE job=?").all(job.id),
+              unverified: true,
+            };
+            exportDraft(output, job, manifest);
+            const required = plan.every((b) => store.checkpoint(job.id, modelId, b.hash));
+            if (!required) throw new Error("Incomplete durable batch manifest");
+            if (await valid(job)) store.ownedSet(job.id, owner, state, problems.length ? "coverage_limitations" : null);
+          }
+        }
+      } catch (error) {
+        // The lease is gone: another process may own the job now, so record nothing here.
+        // release() settles the attempt as uncertain if this worker still holds the row.
+        if (error instanceof LeaseLostError) {
+          leaseLost = true;
+          continue;
+        }
+        const retryAt = (error as { retryAt?: number }).retryAt;
+        if (retryAt)
+          store.sync(repo, kind, {
+            ...store.syncState(repo, kind),
+            reliable: false,
+            retryAt,
+            error: error instanceof Error ? error.message : "GitHub cooldown",
+          });
+        const uncertain = Boolean(
+          attempt &&
+            (signal?.aborted ||
+              (error instanceof Error &&
+                (/AbortError|TimeoutError|TypeError/.test(error.name) ||
+                  /timeout|aborted|network|fetch failed/i.test(error.message)))),
+        );
+        if (attempt) {
+          try {
             store.finish(
               attempt,
               uncertain ? "uncertain" : "failed",
@@ -308,32 +314,43 @@ export async function runOperations(opts: {
               undefined,
               owner,
             );
-          // HTTP/schema failures have a known local outcome. Timeouts/cancellation may have reached the provider.
-          store.ownedSet(
-            job.id,
-            owner,
-            uncertain || signal?.aborted ? "paused" : "failed",
-            uncertain ? "uncertain_request" : attempt ? "provider_or_schema_failure" : "remote_or_export_failure",
-          );
-          break;
-        } finally {
-          clearInterval(heartbeat);
-          store.release(job.id, owner);
+          } catch (finishError) {
+            if (!(finishError instanceof LeaseLostError)) throw finishError;
+            leaseLost = true;
+            continue;
+          }
         }
-        // A coverage limitation needs human evidence, not another paid review.
-        const state = store.jobs(repo, kind).find((j) => j.id === job.id);
-        if (
-          (state?.state === "partial" && state.reason !== "coverage_limitations") ||
-          state?.state === "stale" ||
-          state?.state === "externally_resolved"
-        )
-          break;
+        // HTTP/schema failures have a known local outcome. Timeouts/cancellation may have reached the provider.
+        store.ownedSet(
+          job.id,
+          owner,
+          uncertain || signal?.aborted ? "paused" : "failed",
+          uncertain ? "uncertain_request" : attempt ? "provider_or_schema_failure" : "remote_or_export_failure",
+        );
+        break;
+      } finally {
+        clearInterval(heartbeat);
+        if (store.release(job.id, owner)) leaseLost = true;
       }
-    }),
-  );
+      if (leaseLost) break;
+      // A coverage limitation needs human evidence, not another paid review.
+      const state = store.jobs(repo, kind).find((j) => j.id === job.id);
+      if (
+        (state?.state === "partial" && state.reason !== "coverage_limitations") ||
+        state?.state === "stale" ||
+        state?.state === "externally_resolved"
+      )
+        break;
+    }
+  };
+  // allSettled: one worker's failure must not return control (and let the caller close the
+  // database) while sibling workers still have provider calls and heartbeat timers in flight.
+  const outcomes = await Promise.allSettled(accounts.map(worker));
   store.db
     .prepare("UPDATE v5_runs SET state=? WHERE id=?")
     .run(signal?.aborted ? "paused" : budgetLeft() ? "stopped" : "budget_stop", runId);
+  const failure = outcomes.find((o): o is PromiseRejectedResult => o.status === "rejected");
+  if (failure) throw failure.reason;
   return store.snapshot(repo, kind);
 }
 export const paidModel: Model = async (account, evidence, batch, signal) => {

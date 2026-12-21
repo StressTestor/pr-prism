@@ -1,0 +1,209 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import type { Account, Evidence, Kind, Model, Source } from "../review-operations/contracts.js";
+import { batches, hash } from "../review-operations/contracts.js";
+import { blobHash, coverageManifest } from "../review-operations/integrity.js";
+import { runOperations } from "../review-operations/runner.js";
+import { OperationsStore } from "../review-operations/store.js";
+
+const dirs: string[] = [];
+const stores: OperationsStore[] = [];
+afterEach(() => {
+  for (const s of stores.splice(0)) if (s.db.open) s.close();
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+function setup() {
+  const dir = mkdtempSync(join(tmpdir(), "prism-v5-lease-"));
+  dirs.push(dir);
+  const store = new OperationsStore(join(dir, "v5.sqlite"));
+  stores.push(store);
+  return { dir, store };
+}
+const repo = "example/project";
+const evidence = (number: number, extra: Partial<Evidence> = {}): Evidence => {
+  const e: Evidence = {
+    repo,
+    kind: "pr",
+    number,
+    state: "open",
+    title: `Item ${number}`,
+    body: "body",
+    author: "contributor",
+    createdAt: "2026-01-01",
+    updatedAt: "2026-01-02",
+    head: "head1",
+    base: "base1",
+    labels: [],
+    comments: [],
+    events: [],
+    files: [{ path: "src/a.ts", patch: "@@ -1 +1 @@\n-old\n+new\n", status: "modified" }],
+    limitations: [],
+    observedAt: "2026-01-03",
+    ...extra,
+  };
+  e.files[0].source = {
+    before: "old\n",
+    after: "new\n",
+    baseBlob: blobHash(Buffer.from("old\n")),
+    headBlob: blobHash(Buffer.from("new\n")),
+    baseMode: "100644",
+    headMode: "100644",
+  };
+  e.coverage = { version: 1, expectedFiles: 1, mergeBase: "base1", manifestHash: hash(coverageManifest(e.files)) };
+  return e;
+};
+const perItem = batches(evidence(1)).length;
+const answer = { summary: "Unverified candidate", category: "human_review", findings: [], uncertainty: [] };
+const account = (id: string): Account => ({
+  id,
+  model: "fake-model",
+  endpoint: "https://invalid.example/v1/chat/completions",
+  keyEnv: "FAKE_KEY",
+  leaseKey: `lease-${id}`,
+});
+const sourceOf = (get: (n: number) => Evidence): Source => ({
+  inventory: async () => [],
+  get: async (_r, _k, n) => get(n),
+});
+const expireLeases = (store: OperationsStore) =>
+  store.db.prepare("UPDATE v5_jobs SET expires=? WHERE owner IS NOT NULL").run(Date.now() - 1);
+const run = (
+  store: OperationsStore,
+  dir: string,
+  source: Source,
+  model: Model,
+  extra: Partial<Parameters<typeof runOperations>[0]> = {},
+) =>
+  runOperations({
+    store,
+    source,
+    model,
+    accounts: [account("a")],
+    repo,
+    kind: "pr" as Kind,
+    runId: "run",
+    budget: 10,
+    output: join(dir, "drafts"),
+    ...extra,
+  });
+const jobsOf = (store: OperationsStore) =>
+  store.jobs(repo, "pr").map((j) => ({ number: j.number, state: j.state, reason: j.reason, owner: j.owner }));
+
+describe("Worker lease loss", () => {
+  it("settles a lease lost during a paid call as uncertain, recoverable and acknowledgeable", async () => {
+    const { store, dir } = setup();
+    store.put(evidence(1));
+    store.put(evidence(2));
+    let calls = 0;
+    await expect(
+      run(store, dir, sourceOf(evidence), async () => {
+        calls++;
+        expireLeases(store);
+        return { value: answer };
+      }),
+    ).resolves.toBeDefined();
+    expect(calls).toBe(1);
+    const attempts = store.db.prepare("SELECT id,state FROM v5_attempts").all() as { id: string; state: string }[];
+    expect(attempts).toEqual([{ id: expect.any(String), state: "uncertain" }]);
+    expect(jobsOf(store)[0]).toMatchObject({ number: 1, state: "paused", reason: "uncertain_request", owner: null });
+    expect(store.db.prepare("SELECT state FROM v5_runs").get()).not.toEqual({ state: "running" });
+    expect(store.db.prepare("SELECT COUNT(*) n FROM v5_leases").get()).toEqual({ n: 0 });
+
+    // The charged attempt blocks the account until an operator acknowledges it.
+    await run(
+      store,
+      dir,
+      sourceOf(evidence),
+      async () => {
+        calls++;
+        return { value: answer };
+      },
+      { runId: "second" },
+    );
+    expect(calls).toBe(1);
+    store.recover(repo, "pr");
+    store.acknowledgeUncertain(repo, "pr", attempts[0].id);
+    await run(
+      store,
+      dir,
+      sourceOf(evidence),
+      async () => {
+        calls++;
+        return { value: answer };
+      },
+      { runId: "third" },
+    );
+    // Acknowledged retry redoes item 1 in full, then item 2.
+    expect(calls).toBe(1 + 2 * perItem);
+    expect(store.snapshot(repo, "pr").counts.completed_current).toBe(2);
+    expect(store.snapshot(repo, "pr").runs.every((r) => r.state !== "running")).toBe(true);
+  });
+
+  it("returns a job whose lease expired before any paid call to the claimable queue", async () => {
+    const { store, dir } = setup();
+    store.put(evidence(1));
+    let gets = 0;
+    let calls = 0;
+    const source = sourceOf((n) => {
+      if (gets++ === 0) expireLeases(store);
+      return evidence(n);
+    });
+    await run(store, dir, source, async () => {
+      calls++;
+      return { value: answer };
+    });
+    expect(calls).toBe(0);
+    expect(jobsOf(store)[0]).toMatchObject({ state: "partial", reason: "recovered_checkpoint", owner: null });
+    await run(
+      store,
+      dir,
+      source,
+      async () => {
+        calls++;
+        return { value: answer };
+      },
+      { runId: "second" },
+    );
+    expect(calls).toBe(perItem);
+    expect(store.snapshot(repo, "pr").counts.completed_current).toBe(1);
+  });
+
+  it("lets sibling workers finish when one worker loses its lease", async () => {
+    const { store, dir } = setup();
+    store.put(evidence(1));
+    store.put(evidence(2));
+    let siblingFinished = false;
+    const model: Model = async (acct) => {
+      if (acct.id === "a") {
+        store.db.prepare("UPDATE v5_jobs SET expires=? WHERE owner IS NOT NULL AND number=1").run(Date.now() - 1);
+        return { value: answer };
+      }
+      await new Promise((r) => setTimeout(r, 50));
+      siblingFinished = true;
+      return { value: answer };
+    };
+    await expect(
+      run(store, dir, sourceOf(evidence), model, { accounts: [account("a"), account("b")] }),
+    ).resolves.toBeDefined();
+    expect(siblingFinished).toBe(true);
+    expect(jobsOf(store).find((j) => j.number === 2)).toMatchObject({ state: "completed_current", owner: null });
+    expect(jobsOf(store).find((j) => j.number === 1)).toMatchObject({ state: "paused", reason: "uncertain_request" });
+    expect(store.db.prepare("SELECT state FROM v5_runs").get()).not.toEqual({ state: "running" });
+  });
+
+  it("recover sweeps an orphaned active job left by an older release", () => {
+    const { store } = setup();
+    store.put(evidence(1));
+    store.startRun("r", 5);
+    const job = store.claim(repo, "pr", "dead")!;
+    const attempt = store.reserve("r", job, "a", "m", 0, "h", "dead", 3)!;
+    // Shape left behind by the previous release(): owner cleared, state still active.
+    store.db.prepare("UPDATE v5_jobs SET owner=NULL,expires=NULL WHERE id=?").run(job.id);
+    expect(store.recover(repo, "pr")).toEqual({ resumed: 0, uncertain: 1 });
+    expect(jobsOf(store)[0]).toMatchObject({ state: "paused", reason: "uncertain_request" });
+    store.acknowledgeUncertain(repo, "pr", attempt);
+    expect(jobsOf(store)[0]).toMatchObject({ state: "partial", reason: "recovered_checkpoint" });
+  });
+});

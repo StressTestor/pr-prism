@@ -17,6 +17,13 @@ export interface Job {
   owner: string | null;
   expires: number | null;
 }
+// Raised when a worker's job lease expired (e.g. process suspended) before it could record an outcome.
+export class LeaseLostError extends Error {
+  constructor() {
+    super("Lost worker lease; request outcome remains uncertain");
+    this.name = "LeaseLostError";
+  }
+}
 export class OperationsStore {
   readonly db: Database.Database;
   constructor(file: string, readonly = false) {
@@ -161,27 +168,36 @@ export class OperationsStore {
       .transaction(() => {
         const jobs = this.db
           .prepare(
-            "SELECT * FROM v5_jobs WHERE repo=? AND kind=? AND ((owner IS NOT NULL AND expires<=?) OR (owner IS NULL AND state='paused' AND reason='cancelled'))",
+            "SELECT * FROM v5_jobs WHERE repo=? AND kind=? AND ((owner IS NOT NULL AND expires<=?) OR (owner IS NULL AND state='paused' AND reason='cancelled') OR (owner IS NULL AND state='active'))",
           )
           .all(repo, kind, now) as Job[];
         let resumed = 0,
           uncertain = 0;
         for (const j of jobs) {
-          const pending = this.db
-            .prepare("UPDATE v5_attempts SET state='uncertain' WHERE job=? AND state='attempted'")
-            .run(j.id).changes;
           this.db.prepare("DELETE FROM v5_leases WHERE owner=? AND expires<=?").run(j.owner, now);
-          if (j.state === "active" || (j.state === "paused" && j.reason === "cancelled")) {
-            this.set(j.id, pending ? "paused" : "partial", pending ? "uncertain_request" : "recovered_checkpoint");
-            if (pending) uncertain++;
-            else resumed++;
-          }
-          this.db.prepare("UPDATE v5_jobs SET owner=NULL,expires=NULL WHERE id=?").run(j.id);
-          this.event(j.id, "crash_recovery", { reservedRequestsUncertain: pending, previousOwner: j.owner });
+          const outcome = this.settle(j, "crash_recovery");
+          if (outcome === "uncertain") uncertain++;
+          else if (outcome === "resumed") resumed++;
         }
         return { resumed, uncertain };
       })
       .immediate();
+  }
+  // Shared by recover() and release(): a job that lost its worker keeps its charges, marks in-flight
+  // attempts uncertain, and becomes either operator-gated (paused) or claimable (partial).
+  // Callers must hold an IMMEDIATE transaction.
+  private settle(j: Job, eventKind: string): "uncertain" | "resumed" | null {
+    const pending = this.db
+      .prepare("UPDATE v5_attempts SET state='uncertain' WHERE job=? AND state='attempted'")
+      .run(j.id).changes;
+    let outcome: "uncertain" | "resumed" | null = null;
+    if (j.state === "active" || (j.state === "paused" && j.reason === "cancelled")) {
+      this.set(j.id, pending ? "paused" : "partial", pending ? "uncertain_request" : "recovered_checkpoint");
+      outcome = pending ? "uncertain" : "resumed";
+    }
+    this.db.prepare("UPDATE v5_jobs SET owner=NULL,expires=NULL WHERE id=?").run(j.id);
+    this.event(j.id, eventKind, { reservedRequestsUncertain: pending, previousOwner: j.owner });
+    return outcome;
   }
   acknowledgeUncertain(repo: string, kind: Kind, attempt: string) {
     return this.db
@@ -263,9 +279,21 @@ export class OperationsStore {
       })
       .immediate();
   }
-  release(job: string, owner: string) {
-    this.db.prepare("UPDATE v5_jobs SET owner=NULL,expires=NULL WHERE id=? AND owner=?").run(job, owner);
-    this.db.prepare("DELETE FROM v5_leases WHERE owner=?").run(owner);
+  // Returns true when the worker exited without recording a job outcome (normally a lost lease);
+  // the job is then settled like a crash instead of being left 'active' with no owner.
+  release(job: string, owner: string): boolean {
+    return this.db
+      .transaction(() => {
+        const j = this.db.prepare("SELECT * FROM v5_jobs WHERE id=? AND owner=?").get(job, owner) as Job | undefined;
+        let orphaned = false;
+        if (j?.state === "active") {
+          this.settle(j, "lease_lost");
+          orphaned = true;
+        } else if (j) this.db.prepare("UPDATE v5_jobs SET owner=NULL,expires=NULL WHERE id=?").run(job);
+        this.db.prepare("DELETE FROM v5_leases WHERE owner=?").run(owner);
+        return orphaned;
+      })
+      .immediate();
   }
   reserve(
     run: string,
@@ -327,7 +355,7 @@ export class OperationsStore {
             )
             .get(id, owner, Date.now())
         )
-          throw new Error("Lost worker lease; request outcome remains uncertain");
+          throw new LeaseLostError();
         return (
           this.db
             .prepare(
