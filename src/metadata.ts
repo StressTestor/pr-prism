@@ -14,6 +14,8 @@ import type { PRItem } from "./types.js";
  * can only observe some fields) is checked against it by the compiler instead
  * of asserting the key names at runtime.
  */
+export type MetadataProvenance = "graphql" | "rest" | "mixed";
+
 export type ItemMetadata = {
   author: string;
   authorIsBot: boolean | undefined;
@@ -30,9 +32,18 @@ export type ItemMetadata = {
   nodeId: string | undefined;
   headRefOid: string | undefined;
   closesIssues: number[] | undefined;
+  provenance?: MetadataProvenance;
 };
 
-export function itemMetadata(item: PRItem): ItemMetadata {
+export function itemMetadata(item: PRItem, source?: "graphql" | "rest"): ItemMetadata {
+  const isGraphQL =
+    source === "graphql" ||
+    (source === undefined &&
+      (item.ciStatus !== undefined ||
+        item.reviewCount !== undefined ||
+        item.hasTests !== undefined ||
+        item.closesIssues !== undefined));
+
   return {
     author: item.author,
     authorIsBot: item.authorIsBot,
@@ -45,9 +56,65 @@ export function itemMetadata(item: PRItem): ItemMetadata {
     ciStatus: item.ciStatus,
     reviewCount: item.reviewCount,
     hasTests: item.hasTests,
-    bodyLength: item.body.length,
+    bodyLength: item.body ? item.body.length : 0,
     nodeId: item.nodeId,
     headRefOid: item.headRefOid,
     closesIssues: item.closesIssues,
+    provenance: isGraphQL ? "graphql" : "rest",
+  };
+}
+
+/**
+ * Merges fresh item metadata with the stored copy for a lower-fidelity scan
+ * (REST), which cannot observe every field.
+ *
+ * Fields that drift independently of the head commit (ciStatus, reviewCount,
+ * closesIssues) always take the fresh value: when the scan did not fetch them
+ * they become unknown rather than keeping a value that may be wrong. Fields
+ * derived from the head commit's diff (hasTests, additions, deletions,
+ * changedFiles) are kept only while the head commit is provably unchanged.
+ * nodeId and headRefOid are identifiers and fall back to the stored value.
+ */
+export function preserveItemMetadata(
+  fresh: ItemMetadata,
+  existing?: Record<string, unknown> | ItemMetadata,
+): ItemMetadata {
+  if (!existing) {
+    return fresh;
+  }
+
+  const headRefOid = fresh.headRefOid !== undefined ? fresh.headRefOid : (existing.headRefOid as string | undefined);
+  const nodeId = fresh.nodeId !== undefined ? fresh.nodeId : (existing.nodeId as string | undefined);
+
+  const headUnchanged =
+    fresh.headRefOid !== undefined && existing.headRefOid !== undefined && fresh.headRefOid === existing.headRefOid;
+  const keep = <T>(freshValue: T | undefined, key: string): T | undefined =>
+    freshValue !== undefined
+      ? freshValue
+      : headUnchanged
+        ? ((existing as Record<string, unknown>)[key] as T | undefined)
+        : undefined;
+
+  const hasTests = keep(fresh.hasTests, "hasTests");
+  const additions = keep(fresh.additions, "additions");
+  const deletions = keep(fresh.deletions, "deletions");
+  const changedFiles = keep(fresh.changedFiles, "changedFiles");
+
+  const hasGraphQLFields =
+    fresh.ciStatus !== undefined ||
+    fresh.reviewCount !== undefined ||
+    fresh.closesIssues !== undefined ||
+    hasTests !== undefined;
+  const provenance: MetadataProvenance = fresh.provenance === "graphql" || hasGraphQLFields ? "graphql" : "rest";
+
+  return {
+    ...fresh,
+    hasTests,
+    additions,
+    deletions,
+    changedFiles,
+    headRefOid,
+    nodeId,
+    provenance,
   };
 }

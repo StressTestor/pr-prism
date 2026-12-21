@@ -2,6 +2,54 @@
 
 all notable changes to pr-prism are documented here.
 
+## [unreleased]
+
+the v4 maintainer workflows and v5 backlog review from #32, thanks @alteixeira20.
+
+### upgrading
+
+**node 22 is now the minimum.** `engines.node` moves from `>=20` to `>=22`, which
+`@typesafe-ai/sdk` requires, and CI runs 22 and 24. anyone on node 20 has to upgrade first.
+
+### added
+
+- `prism maintainer`: worklist, item detail, duplicate clusters, editable draft responses
+  (dry-run only) and a backlog report
+- `prism housekeeping relationships|closures|calibrate|plan|run`: relationship discovery,
+  evidence-tiered closure candidates, priority calibration and a reproducible triage plan. it never
+  closes anything
+- `prism pipeline plan|status|run`: the staged scan-to-review pipeline with call and cost
+  projection and resume
+- `prism decide evaluate|show|status`: optional jev typed decisions. off unless
+  `decisions.enabled: true`, and advisory only: default ordering, closure verification and review
+  seeding ignore it unless you pass `--sort urgency` or `--jev-routing`
+- v4 durable review queue (`prism review --queue-db`): sqlite leases, checkpoints, a usage ledger,
+  scheduling across up to 5 accounts (one per provider endpoint) and a `--max-jobs` cap that
+  counts every dispatched call, retries included
+- v5 backlog review (`prism review --all-open`): a separate database, GET-only github reads,
+  metadata-first reconciliation, selective evidence hydration, an atomic `--max-new-calls` budget
+  and crash recovery that never re-sends an uncertain paid call on its own
+- `--dry-run` on every review path makes no provider call, and a review path rejects flags it
+  doesn't implement instead of ignoring them
+
+### changed
+
+- the cli and github client are split into `src/cli/commands/*` and `src/github/*`. no command or
+  flag changed
+
+### provider terms
+
+review accounts are limited to one per provider endpoint in both v4 and v5. running several keys
+against one provider to raise its rate or concurrency limit is what provider terms prohibit
+(featherless: "exceeding any rate limits", "bypassing any protective measures"), and featherless
+chat plans are for personal interactive use. automated review runs belong on a pay-as-you-go plan.
+
+### known limitations
+
+- v5 treats every github 403 as a cooldown and stops claiming for the run. that's right for a rate
+  limit or a token that can't read the repo, but a 403 on one item's sources stops every run until
+  the token can read them
+
 ## [4.0.0] - 2026-07-30
 
 ### upgrading

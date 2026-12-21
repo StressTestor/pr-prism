@@ -25,6 +25,13 @@ export interface VectorStoreOptions {
 export const VECTOR_GEOMETRY_VERSION = "1";
 
 /**
+ * Maximum characters of an item body persisted in items.body_snippet. The full
+ * length is kept in metadata.bodyLength so consumers can tell when the stored
+ * body is a cut-down copy.
+ */
+export const STORED_BODY_SNIPPET_MAX_CHARS = 500;
+
+/**
  * vec0 has no cosine mode here: the table is declared without a distance
  * metric, so sqlite-vec returns L2. For unit vectors L2 and cosine are the same
  * ordering and convert exactly, which is why vectors are normalised on write
@@ -62,7 +69,12 @@ export class VectorStore {
     // Compiled here rather than per item: a malformed window throws now instead
     // of quietly matching nothing on every read.
     this.incidentWindows = compileIncidentWindows(options.incidentWindows ?? []);
-    const p = dbPath || resolve(process.cwd(), "data", "prism.db");
+    const p =
+      dbPath ||
+      process.env.PRISM_DB_PATH ||
+      (process.env.PRISM_DATA_DIR
+        ? resolve(process.env.PRISM_DATA_DIR, "prism.db")
+        : resolve(process.cwd(), "data", "prism.db"));
     mkdirSync(resolve(p, ".."), { recursive: true });
     this.db = new Database(p);
     this.db.pragma("busy_timeout = 5000");

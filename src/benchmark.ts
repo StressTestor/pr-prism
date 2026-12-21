@@ -9,7 +9,7 @@ import { type EnvConfig, getRepos, loadConfig, loadEnvConfig, parseRepo } from "
 import { createEmbeddingProvider, type ProviderConfig, prepareEmbeddingText } from "./embeddings.js";
 import { GitHubClient } from "./github.js";
 import { endpointFingerprint, normalizeHttpBaseUrl } from "./provider-url.js";
-import { VectorStore } from "./store.js";
+import { STORED_BODY_SNIPPET_MAX_CHARS, VectorStore } from "./store.js";
 import type { PRItem, StoreItem } from "./types.js";
 
 // ── types ────────────────────────────────────────────────────────
@@ -323,7 +323,7 @@ export async function runBenchmarkForModel(
           number: item.number,
           repo: item.repo,
           title: item.title,
-          bodySnippet: (item.body || "").slice(0, 500),
+          bodySnippet: (item.body || "").slice(0, STORED_BODY_SNIPPET_MAX_CHARS),
           embedding: new Float32Array(embeddings[j]),
           metadata: {
             author: item.author,

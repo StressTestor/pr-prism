@@ -128,6 +128,7 @@ export interface PipelineContext {
     LLM_API_KEY?: string;
     LLM_MODEL: string;
     LLM_BASE_URL?: string;
+    DECISION_ENABLED?: boolean;
   };
   owner: string;
   repo: string;

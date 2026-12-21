@@ -29,6 +29,53 @@ function redactSecrets(value: string, secrets: Array<string | undefined> = []): 
   return sanitized;
 }
 
+// Patterns for credential-shaped substrings in provider error text. Applied on
+// top of exact-secret redaction because a provider may echo a key we did not
+// configure for this call (another account's, or one embedded in a URL).
+const KEY_SHAPED_PATTERNS: Array<[RegExp, string]> = [
+  // "Bearer <token>" in echoed headers
+  [/\b(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, "$1[REDACTED]"],
+  // key=value / "key": "value" for credential-named fields
+  [
+    // \b keeps substrings like max_token= from matching the bare token field.
+    /(\b(?:api[_-]?key|apikey|access[_-]?token|token|secret|password|authorization)["']?\s*[:=]\s*["']?)(?!Bearer\b)[^\s"',;}&]+/gi,
+    "$1[REDACTED]",
+  ],
+  // vendor-prefixed keys: sk-, pk-, rk-, gh?_ , xox?-
+  [/\b(?:sk|pk|rk)-[A-Za-z0-9_-]{8,}/g, "[REDACTED]"],
+  [/\bgh[pousr]_[A-Za-z0-9]{16,}/g, "[REDACTED]"],
+  [/\bxox[abprs]-[A-Za-z0-9-]{8,}/g, "[REDACTED]"],
+  // long opaque tokens: 32+ unseparated alphanumerics mixing letters and digits.
+  // Hyphens are excluded so UUIDs and hyphenated model ids survive. Provider request,
+  // message and trace ids (req_/request_/msg_/trace_) and digests written as sha1: or
+  // sha256: are diagnostics, not credentials, so they survive too. Bare long hex with
+  // no such context is still redacted: it could be a hex api key.
+  [
+    /\b(?<!sha(?:1|256):)(?!(?:req|request|msg|trace)_)(?=[A-Za-z0-9_]*\d)(?=[A-Za-z0-9_]*[A-Za-z])[A-Za-z0-9_]{32,}\b/g,
+    "[REDACTED]",
+  ],
+];
+
+/** Redact credential-shaped substrings from free text. */
+export function redactKeyShaped(value: string): string {
+  let out = value;
+  for (const [pattern, replacement] of KEY_SHAPED_PATTERNS) out = out.replace(pattern, replacement);
+  return out;
+}
+
+/**
+ * Make provider error text safe to print: drop known secrets, redact anything
+ * key-shaped, collapse whitespace and cap the length.
+ */
+export function sanitizeProviderMessage(
+  value: string,
+  secrets: Array<string | undefined> = [],
+  maxLength = 300,
+): string {
+  const cleaned = redactKeyShaped(redactSecrets(value, secrets)).replace(/\s+/g, " ").trim();
+  return cleaned.length > maxLength ? `${cleaned.slice(0, maxLength - 3)}...` : cleaned;
+}
+
 export function classifyFetchError(provider: string, err: any, opts?: ProviderErrorOptions): ProviderError {
   const msg = redactSecrets(err?.message || String(err), opts?.secrets);
   const code = err?.code || err?.cause?.code;
@@ -87,11 +134,11 @@ export function classifyHttpError(
   opts?: ProviderErrorOptions,
 ): ProviderError {
   const envVar = opts?.apiKeyEnvVar || "API key";
-  const sanitizedBody = redactSecrets(body, opts?.secrets);
+  const sanitizedBody = redactKeyShaped(redactSecrets(body, opts?.secrets));
 
   switch (status) {
     case 401:
-      return new ProviderError(provider, "Invalid API key", `Check ${envVar} in your .env`);
+      return new ProviderError(provider, "Invalid API key", `Check ${envVar} in your .env`, status);
     case 403: {
       if (provider === "GitHub") {
         if (sanitizedBody.includes("scope") || sanitizedBody.includes("permission")) {
@@ -99,34 +146,47 @@ export function classifyHttpError(
             provider,
             "Token lacks required scopes",
             "Needs `repo` for private repos, `public_repo` for public. Generate at https://github.com/settings/tokens",
+            status,
           );
         }
         return new ProviderError(
           provider,
           "Token invalid or expired",
           "Generate a new PAT at https://github.com/settings/tokens",
+          status,
         );
       }
-      return new ProviderError(provider, `Forbidden (403)`, `Check ${envVar} permissions`);
+      return new ProviderError(provider, `Forbidden (403)`, `Check ${envVar} permissions`, status);
     }
     case 404:
       if (provider === "Ollama") {
         const modelMatch = sanitizedBody.match(/model ['"]?([^'"]+)['"]?/i);
         const model = modelMatch?.[1] || "the requested model";
-        return new ProviderError(provider, `Model not found: ${model}`, `Pull it with: ollama pull ${model}`);
+        return new ProviderError(provider, `Model not found: ${model}`, `Pull it with: ollama pull ${model}`, status);
       }
-      return new ProviderError(provider, `Not found (404): ${sanitizedBody.slice(0, 100)}`, "Check your configuration");
+      return new ProviderError(
+        provider,
+        `Not found (404): ${sanitizedBody.slice(0, 100)}`,
+        "Check your configuration",
+        status,
+      );
     case 429:
-      return new ProviderError(provider, "Rate limited", "Waiting before retry...");
+      return new ProviderError(provider, "Rate limited", "Waiting before retry...", status);
     case 500:
     case 502:
     case 503:
-      return new ProviderError(provider, `Server error (${status})`, `${provider} may be down. Try again later`);
+      return new ProviderError(
+        provider,
+        `Server error (${status})`,
+        `${provider} may be down. Try again later`,
+        status,
+      );
     default:
       return new ProviderError(
         provider,
         `Returned ${status}: ${sanitizedBody.slice(0, 200)}`,
         "Check your .env configuration",
+        status,
       );
   }
 }
