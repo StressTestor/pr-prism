@@ -82,6 +82,11 @@ describe("classifyProviderError decides by status first", () => {
     [403, "auth_failed", true],
     [402, "credit_exhausted", true],
     [429, "rate_limited", false],
+    // 404 means this account's endpoint or model is wrong, not the job
+    [404, "auth_failed", true],
+    [408, "transient_error", false],
+    [409, "request_rejected", false],
+    [413, "request_rejected", false],
     [500, "transient_error", false],
     [503, "transient_error", false],
   ];

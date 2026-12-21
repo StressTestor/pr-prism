@@ -243,14 +243,16 @@ export function loadMultiAccountProfilesFromEnv(env: NodeJS.ProcessEnv = process
 }
 
 /**
- * Status-first classification. Returns null for statuses with no dedicated rule
- * (for example 404 or 409) so the caller falls through to its default.
+ * Status-first classification. Returns null for statuses outside 4xx/5xx, so the
+ * caller falls back to message heuristics.
  *
  * - 400/422: the request itself is bad. Permanent job failure, never retried on any account.
  * - 401/403: credential rejected. Disable that account; the job is requeued for healthy accounts.
  * - 402: account out of credit. Disable that account; the job is requeued for healthy accounts.
+ * - 404: this account's endpoint or model is missing. Disable that account; requeue the job.
  * - 429: rate limited. Cooldown and retry.
- * - 5xx: transient.
+ * - 408 and 5xx: transient.
+ * - any other 4xx: permanent job failure, like 400/422.
  */
 function classifyByHttpStatus(status: number, message: string, code: unknown): ClassifiedError | null {
   const errorCode = typeof code === "string" && code ? code : undefined;
@@ -294,7 +296,29 @@ function classifyByHttpStatus(status: number, message: string, code: unknown): C
       disableAccount: false,
     };
   }
-  if (status >= 500 && status <= 599) {
+  if (status === 404) {
+    // This account's endpoint or model does not exist; the job itself is fine.
+    return {
+      kind: "auth_failed",
+      httpStatus: status,
+      errorCode: errorCode || "ENDPOINT_NOT_FOUND",
+      message,
+      retryableOnOtherAccount: true,
+      disableAccount: true,
+    };
+  }
+  if (status >= 400 && status <= 499 && status !== 408) {
+    // Any other client error rejects this request on every account.
+    return {
+      kind: "request_rejected",
+      httpStatus: status,
+      errorCode: errorCode || "REQUEST_REJECTED",
+      message,
+      retryableOnOtherAccount: false,
+      disableAccount: false,
+    };
+  }
+  if (status === 408 || (status >= 500 && status <= 599)) {
     return {
       kind: "transient_error",
       httpStatus: status,
