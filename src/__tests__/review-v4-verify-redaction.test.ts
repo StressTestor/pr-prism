@@ -79,4 +79,14 @@ describe("redactKeyShaped", () => {
     const text = "Model Qwen/Qwen3-Coder-30B-A3B-Instruct not available on this plan (402)";
     expect(redactKeyShaped(text)).toBe(text);
   });
+
+  it("keeps request ids and long hyphenated model ids", () => {
+    const text =
+      "request 550e8400-e29b-41d4-a716-446655440000 failed for model deepseek-ai-DeepSeek-R1-Distill-Qwen-32B-Instruct-v2";
+    expect(redactKeyShaped(text)).toBe(text);
+  });
+
+  it("still redacts a long unseparated alphanumeric token", () => {
+    expect(redactKeyShaped(`trace ${LONG_TOKEN} end`)).toBe("trace [REDACTED] end");
+  });
 });

@@ -44,8 +44,9 @@ const KEY_SHAPED_PATTERNS: Array<[RegExp, string]> = [
   [/\b(?:sk|pk|rk)-[A-Za-z0-9_-]{8,}/g, "[REDACTED]"],
   [/\bgh[pousr]_[A-Za-z0-9]{16,}/g, "[REDACTED]"],
   [/\bxox[abprs]-[A-Za-z0-9-]{8,}/g, "[REDACTED]"],
-  // long opaque tokens (hex/base64-ish runs with no separators a model id would have)
-  [/\b[A-Za-z0-9_-]{32,}\b/g, "[REDACTED]"],
+  // long opaque tokens: 32+ unseparated alphanumerics mixing letters and digits.
+  // Hyphens are excluded so UUIDs and hyphenated model ids survive.
+  [/\b(?=[A-Za-z0-9_]*\d)(?=[A-Za-z0-9_]*[A-Za-z])[A-Za-z0-9_]{32,}\b/g, "[REDACTED]"],
 ];
 
 /** Redact credential-shaped substrings from free text. */
