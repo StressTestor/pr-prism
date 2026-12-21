@@ -149,13 +149,21 @@ function atomic(file: string, value: string) {
     unlinkSync(temp);
   }
 }
+// CommonMark closes a fence only with a run at least as long as the opener, so a fence longer than
+// any backtick run in the content cannot be closed early by model output embedded in it.
+function fenceFor(content: string): string {
+  const longest = Math.max(0, ...(content.match(/`+/g) ?? []).map((run) => run.length));
+  return "`".repeat(Math.max(3, longest + 1));
+}
 function exportDraft(dir: string, job: Job, snapshot: unknown) {
   mkdirSync(dir, { recursive: true });
   const file = join(dir, `${job.id}-${randomUUID()}`);
-  atomic(`${file}.json`, JSON.stringify(snapshot, null, 2));
+  const json = JSON.stringify(snapshot, null, 2);
+  const fence = fenceFor(json);
+  atomic(`${file}.json`, json);
   atomic(
     `${file}.md`,
-    `# Unverified ${job.kind} #${job.number}\n\nEvidence: ${job.fingerprint}\n\nIndependent source/test verification and fresh remote checks required.\n\n\`\`\`json\n${JSON.stringify(snapshot, null, 2)}\n\`\`\`\n`,
+    `# Unverified ${job.kind} #${job.number}\n\nEvidence: ${job.fingerprint}\n\nIndependent source/test verification and fresh remote checks required.\n\n${fence}json\n${json}\n${fence}\n`,
   );
 }
 // A job that keeps failing transiently (including paid provider 5xx/429 attempts) is retried in

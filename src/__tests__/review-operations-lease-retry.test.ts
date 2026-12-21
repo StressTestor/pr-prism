@@ -407,3 +407,24 @@ describe("Checkpoint reuse across evidence versions", () => {
     ).toEqual(["pending", "stale"]);
   });
 });
+
+describe("Draft markdown export", () => {
+  it("fences model output with a fence longer than any backtick run it contains", async () => {
+    const { store, dir } = setup();
+    store.put(evidence(1));
+    const hostile = { ...answer, summary: "done\n```\n# injected heading\n`````" };
+    await run(store, dir, sourceOf(evidence), async () => ({ value: hostile }));
+    const drafts = join(dir, "drafts");
+    const markdown = readFileSync(join(drafts, readdirSync(drafts).find((f) => f.endsWith(".md"))!), "utf8");
+    const fences = markdown.split("\n").filter((line) => /^`{3,}/.test(line));
+    expect(fences).toHaveLength(2);
+    const [open, close] = fences;
+    expect(open).toMatch(/^`+json$/);
+    expect(close).toBe(open.replace("json", ""));
+    const body = markdown.slice(markdown.indexOf(open) + open.length + 1, markdown.lastIndexOf(close));
+    expect(body).toContain("`````");
+    const longest = Math.max(...(body.match(/`+/g) ?? [""]).map((run) => run.length));
+    expect(close.length).toBeGreaterThan(longest);
+    expect(JSON.parse(body).attempts[0].result).toContain("`````");
+  });
+});
