@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -154,7 +154,8 @@ describe("CLI Characterization - Validation & Mutex Rules", () => {
   });
 
   it("handles reset gracefully in isolated temp dir when database does not exist", () => {
-    const tempDir = mkdtempSync(join(tmpdir(), "prism-reset-absent-"));
+    // realpath: macOS tmpdir is a symlink (/var -> /private/var) and the CLI reports the resolved path
+    const tempDir = realpathSync(mkdtempSync(join(tmpdir(), "prism-reset-absent-")));
     try {
       const res = runCli(["reset", "-y"], { cwd: tempDir });
       expect(res.exitCode).toBe(0);

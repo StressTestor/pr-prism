@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Command } from "commander";
@@ -413,7 +413,8 @@ describe("CLI Behavior - Markdown Report Formatting Details", () => {
 
 describe("CLI Behavior - Working Directory & Database Path Isolation", () => {
   it("resolves database relative to custom working directory", async () => {
-    const tempDir = mkdtempSync(join(tmpdir(), "prism-cwd-test-"));
+    // realpath: macOS tmpdir is a symlink (/var -> /private/var) and the CLI reports the resolved path
+    const tempDir = realpathSync(mkdtempSync(join(tmpdir(), "prism-cwd-test-")));
     try {
       const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
       const prevCwd = process.cwd();
