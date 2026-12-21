@@ -177,7 +177,7 @@ export class OperationsStore {
       .transaction(() => {
         const jobs = this.db
           .prepare(
-            "SELECT * FROM v5_jobs WHERE repo=? AND kind=? AND ((owner IS NOT NULL AND expires<=?) OR (owner IS NULL AND state='paused' AND reason='cancelled') OR (owner IS NULL AND state='active'))",
+            "SELECT * FROM v5_jobs WHERE repo=? AND kind=? AND ((owner IS NOT NULL AND expires<=?) OR (owner IS NULL AND state='paused' AND reason='cancelled') OR (owner IS NULL AND state='active') OR (owner IS NULL AND EXISTS (SELECT 1 FROM v5_attempts a WHERE a.job=v5_jobs.id AND a.state='attempted')))",
           )
           .all(repo, kind, now) as Job[];
         let resumed = 0,
@@ -199,7 +199,7 @@ export class OperationsStore {
     const pending = this.db
       .prepare("UPDATE v5_attempts SET state='uncertain' WHERE job=? AND state='attempted'")
       .run(j.id).changes;
-    let outcome: "uncertain" | "resumed" | null = null;
+    let outcome: "uncertain" | "resumed" | null = pending ? "uncertain" : null;
     if (j.state === "active" || (j.state === "paused" && j.reason === "cancelled")) {
       this.set(j.id, pending ? "paused" : "partial", pending ? "uncertain_request" : "recovered_checkpoint");
       outcome = pending ? "uncertain" : "resumed";
@@ -305,7 +305,11 @@ export class OperationsStore {
       .transaction(() => {
         const j = this.db.prepare("SELECT * FROM v5_jobs WHERE id=? AND owner=?").get(job, owner) as Job | undefined;
         let orphaned = false;
-        if (j?.state === "active") {
+        const inFlight =
+          j && this.db.prepare("SELECT 1 FROM v5_attempts WHERE job=? AND state='attempted'").get(job) !== undefined;
+        // An attempt still 'attempted' at release means its outcome was never recorded, even if the
+        // job meanwhile went stale or was resolved elsewhere.
+        if (j && (j.state === "active" || inFlight)) {
           this.settle(j, "lease_lost");
           orphaned = true;
         } else if (j) this.db.prepare("UPDATE v5_jobs SET owner=NULL,expires=NULL WHERE id=?").run(job);

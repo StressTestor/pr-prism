@@ -6,7 +6,7 @@ import type { Account, Evidence, Kind, Model, Source } from "../review-operation
 import { batches, hash } from "../review-operations/contracts.js";
 import { blobHash, coverageManifest } from "../review-operations/integrity.js";
 import { runOperations } from "../review-operations/runner.js";
-import { OperationsStore } from "../review-operations/store.js";
+import { LeaseLostError, OperationsStore } from "../review-operations/store.js";
 
 const dirs: string[] = [];
 const stores: OperationsStore[] = [];
@@ -191,6 +191,34 @@ describe("Worker lease loss", () => {
     expect(jobsOf(store).find((j) => j.number === 2)).toMatchObject({ state: "completed_current", owner: null });
     expect(jobsOf(store).find((j) => j.number === 1)).toMatchObject({ state: "paused", reason: "uncertain_request" });
     expect(store.db.prepare("SELECT state FROM v5_runs").get()).not.toEqual({ state: "running" });
+  });
+
+  it("settles an in-flight attempt when another process marked the job stale during the call", () => {
+    const { store } = setup();
+    store.put(evidence(1));
+    store.startRun("r", 5);
+    const job = store.claim(repo, "pr", "w")!;
+    const attempt = store.reserve("r", job, "a", "m", 0, "h", "w", 3)!;
+    // A concurrent reconcile observes new evidence, then the suspended worker's lease lapses.
+    store.put(evidence(1, { body: "edited" }));
+    expireLeases(store);
+    expect(() => store.finish(attempt, "completed", answer, undefined, undefined, "w")).toThrow(LeaseLostError);
+    store.release(job.id, "w");
+    expect(store.db.prepare("SELECT state FROM v5_attempts WHERE id=?").get(attempt)).toEqual({ state: "uncertain" });
+    store.acknowledgeUncertain(repo, "pr", attempt);
+  });
+
+  it("recover settles an attempt stranded on an ownerless non-active job", () => {
+    const { store } = setup();
+    store.put(evidence(1));
+    store.startRun("r", 5);
+    const job = store.claim(repo, "pr", "dead")!;
+    const attempt = store.reserve("r", job, "a", "m", 0, "h", "dead", 3)!;
+    // Shape left by the previous release() when the job had gone stale mid-call.
+    store.db.prepare("UPDATE v5_jobs SET owner=NULL,expires=NULL,state='stale' WHERE id=?").run(job.id);
+    expect(store.recover(repo, "pr").uncertain).toBe(1);
+    store.acknowledgeUncertain(repo, "pr", attempt);
+    expect(jobsOf(store)[0]).toMatchObject({ state: "stale" });
   });
 
   it("recover sweeps an orphaned active job left by an older release", () => {
