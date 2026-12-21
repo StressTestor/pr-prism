@@ -18,7 +18,7 @@ import { classifyClusterRelation } from "./relations.js";
 import { escapeTableCell, sanitizeTitle } from "./sanitize.js";
 import { buildScorerContext, rankPRs } from "./scorer.js";
 import { cosineSimilarity, isZeroVector } from "./similarity.js";
-import { VECTOR_GEOMETRY_VERSION, VectorStore } from "./store.js";
+import { STORED_BODY_SNIPPET_MAX_CHARS, VECTOR_GEOMETRY_VERSION, VectorStore } from "./store.js";
 import type { EmbeddingProvider, PipelineContext, PRItem, StoreItem } from "./types.js";
 import { checkVisionAlignment } from "./vision.js";
 import { createWriteGate, resolveWriteMode } from "./write-gate.js";
@@ -312,7 +312,7 @@ export async function runScan(
         number: item.number,
         repo: repoFull,
         title: item.title,
-        bodySnippet: item.body.slice(0, 500),
+        bodySnippet: item.body.slice(0, STORED_BODY_SNIPPET_MAX_CHARS),
         embedding,
         metadata,
         createdAt: item.createdAt,

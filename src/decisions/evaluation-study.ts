@@ -7,6 +7,7 @@ import {
   evaluateJevFirstItem,
   JEV_FIRST_QUESTIONS,
   JEV_FIRST_SCHEMA_VERSION,
+  JEV_MAX_BODY_CHARS,
   type JevFirstDecisionRecord,
   prepareJevFirstState,
 } from "./triage-v2.js";
@@ -283,7 +284,7 @@ export async function runJevEvaluationBatch(
 ): Promise<BatchEvaluationResult> {
   const concurrency = Math.max(1, Math.min(10, options.concurrency ?? 5));
   const model = options.model || DEFAULT_JEV_MODEL;
-  const maxBodyLength = options.maxBodyLength ?? 14000;
+  const maxBodyLength = options.maxBodyLength ?? JEV_MAX_BODY_CHARS;
   const rubricHash = computeRubricHash(JEV_FIRST_QUESTIONS, JEV_FIRST_SCHEMA_VERSION);
 
   const records: JevFirstDecisionRecord[] = new Array(items.length);

@@ -27,7 +27,7 @@ import { join } from "node:path";
 import type { PRItem } from "../types.js";
 import { GENERIC_TECHNICAL_DOMAINS } from "./evaluator.js";
 import { DEFAULT_JEV_MODEL } from "./jev-provider.js";
-import { DEFAULT_MAX_TITLE, sanitizeUntrustedText } from "./sanitize.js";
+import { DEFAULT_MAX_TITLE, sanitizeUntrustedText, sanitizeUntrustedTextReportingTruncation } from "./sanitize.js";
 import type {
   AdvisoryRoutingDecision,
   ChoiceAnswer,
@@ -42,6 +42,9 @@ import type {
 } from "./types.js";
 
 export const JEV_FIRST_SCHEMA_VERSION = "2.0.0";
+
+/** Maximum description characters sent to Jev for one item. Longer bodies are cut and flagged. */
+export const JEV_MAX_BODY_CHARS = 14000;
 
 /**
  * Official TypeSafe Jev 1.14 pricing (`https://docs.typesafe.ai/models`):
@@ -434,7 +437,13 @@ export interface EvaluateJevFirstOptions {
   model?: string;
   timeoutMs?: number;
   maxBodyLength?: number;
+  /** Length of the original body before any upstream cut (e.g. the stored snippet). */
   fullBodyLength?: number;
+  /**
+   * Set when the body was cut before reaching this function and its original
+   * length is unknown. Forces isInputTruncated so the cut is never hidden.
+   */
+  inputTruncatedUpstream?: boolean;
   prQualityScore?: number;
   productRelevanceScore?: number;
   thresholds?: Partial<JevFirstRoutingThresholds>;
@@ -443,28 +452,39 @@ export interface EvaluateJevFirstOptions {
 /**
  * Prepares sanitized structured state for Jev-First v2 evaluation while tracking
  * exact full-description length and truncation status.
+ *
+ * isInputTruncated is true whenever Jev sees less than the original text: the
+ * body was cut upstream (fullBodyLength exceeds what was received, or
+ * inputTruncatedUpstream is set), cut here to maxBodyLength, or the title or
+ * body was cut by sanitization.
  */
 export function prepareJevFirstState(
   item: PRItem,
-  opts: { maxBodyLength?: number; fullBodyLength?: number } = {},
+  opts: { maxBodyLength?: number; fullBodyLength?: number; inputTruncatedUpstream?: boolean } = {},
 ): {
   state: Record<string, unknown>;
   fullBodyLength: number;
   effectiveBodyLength: number;
   isInputTruncated: boolean;
 } {
-  const maxBody = opts.maxBodyLength ?? 14000;
+  const maxBody = opts.maxBodyLength ?? JEV_MAX_BODY_CHARS;
   const rawBody = item.body || "";
-  const fullBodyLength = opts.fullBodyLength ?? rawBody.length;
-  const isInputTruncated = fullBodyLength > maxBody || rawBody.length > maxBody;
+  const fullBodyLength = Math.max(opts.fullBodyLength ?? rawBody.length, rawBody.length);
   const effectiveRawBody = rawBody.length > maxBody ? rawBody.slice(0, maxBody) : rawBody;
-  const sanitizedBody = sanitizeUntrustedText(effectiveRawBody, maxBody, true);
+  const body = sanitizeUntrustedTextReportingTruncation(effectiveRawBody, maxBody, true);
+  const title = sanitizeUntrustedTextReportingTruncation(item.title, DEFAULT_MAX_TITLE, true);
+  const isInputTruncated =
+    opts.inputTruncatedUpstream === true ||
+    fullBodyLength > effectiveRawBody.length ||
+    body.truncated ||
+    title.truncated;
+  const sanitizedBody = body.text;
 
   const state: Record<string, unknown> = {
     repo: sanitizeUntrustedText(item.repo, 200, false),
     number: Number.isInteger(item.number) ? item.number : 0,
     type: item.type === "pr" ? "pr" : "issue",
-    title: sanitizeUntrustedText(item.title, DEFAULT_MAX_TITLE, true),
+    title: title.text,
     labels: Array.isArray(item.labels)
       ? item.labels.map((l) => sanitizeUntrustedText(l, 100, false)).filter(Boolean)
       : [],
@@ -498,10 +518,11 @@ export async function evaluateJevFirstItem(
   provider: DecisionProvider,
   options: EvaluateJevFirstOptions = {},
 ): Promise<JevFirstDecisionRecord> {
-  const maxBody = options.maxBodyLength ?? 14000;
+  const maxBody = options.maxBodyLength ?? JEV_MAX_BODY_CHARS;
   const { state, fullBodyLength, effectiveBodyLength, isInputTruncated } = prepareJevFirstState(item, {
     maxBodyLength: maxBody,
     fullBodyLength: options.fullBodyLength,
+    inputTruncatedUpstream: options.inputTruncatedUpstream,
   });
 
   const thresholds: JevFirstRoutingThresholds = {
@@ -551,7 +572,7 @@ export function composeJevFirstDecisionRecord(
   const rawBody = item.body || "";
   const fullBodyLength = context.fullBodyLength ?? rawBody.length;
   const effectiveBodyLength = context.effectiveBodyLength ?? rawBody.length;
-  const isInputTruncated = context.isInputTruncated ?? fullBodyLength > 14000;
+  const isInputTruncated = context.isInputTruncated ?? fullBodyLength > effectiveBodyLength;
   const thresholds: JevFirstRoutingThresholds = {
     ...DEFAULT_JEV_FIRST_THRESHOLDS,
     ...context.thresholds,

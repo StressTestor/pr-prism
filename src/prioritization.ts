@@ -18,6 +18,7 @@
 import type { PrismConfig } from "./config.js";
 import {
   evaluateDeterministicSafetyGates,
+  JEV_MAX_BODY_CHARS,
   type JevComplexityTier,
   type JevFirstCategory,
   type JevFirstDecisionRecord,
@@ -356,7 +357,7 @@ export function prioritizePullRequests(
     const jev = options.jevDecisionsByKey?.get(key);
     const fullBodyLength =
       options.fullBodyLengthsByKey?.get(key) ?? jev?.item.fullBodyLength ?? (item.body ? item.body.length : 0);
-    const isInputTruncated = jev?.item.isInputTruncated ?? fullBodyLength > 14000;
+    const isInputTruncated = jev?.item.isInputTruncated ?? fullBodyLength > JEV_MAX_BODY_CHARS;
 
     // 1. Existing PR-Prism objective score & signals
     const scored = scorePR(item, config, { authorMergeCounts });
@@ -601,7 +602,7 @@ export function prioritizeIssues(
     const jev = options.jevDecisionsByKey?.get(key);
     const fullBodyLength =
       options.fullBodyLengthsByKey?.get(key) ?? jev?.item.fullBodyLength ?? (item.body ? item.body.length : 0);
-    const isInputTruncated = jev?.item.isInputTruncated ?? fullBodyLength > 14000;
+    const isInputTruncated = jev?.item.isInputTruncated ?? fullBodyLength > JEV_MAX_BODY_CHARS;
 
     // 1. Existing PR-Prism objective signals (using issue-appropriate description quality, recency, author history)
     const scored = scorePR(item, config, { authorMergeCounts });

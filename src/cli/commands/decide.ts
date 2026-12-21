@@ -12,8 +12,26 @@ import {
   type JevFirstDecisionRecord,
 } from "../../decisions/triage-v2.js";
 import { createPipelineContext } from "../../pipeline.js";
+import { STORED_BODY_SNIPPET_MAX_CHARS } from "../../store.js";
 import type { PRItem } from "../../types.js";
 import { getDatabasePath, getDecisionsDatabasePath } from "../shared/paths.js";
+
+/**
+ * Stored items carry a body snippet capped at STORED_BODY_SNIPPET_MAX_CHARS
+ * with the original length in metadata.bodyLength. Returns what Jev needs to
+ * report truncation honestly. A legacy row without bodyLength whose snippet
+ * sits at the cap may have been cut, so it is reported as truncated.
+ */
+export function storedBodyTruncation(item: PRItem & { metadata?: Record<string, unknown> }): {
+  fullBodyLength?: number;
+  inputTruncatedUpstream: boolean;
+} {
+  const recorded = item.metadata?.bodyLength;
+  if (typeof recorded === "number" && Number.isFinite(recorded) && recorded >= 0) {
+    return { fullBodyLength: recorded, inputTruncatedUpstream: false };
+  }
+  return { inputTruncatedUpstream: (item.body ?? "").length >= STORED_BODY_SNIPPET_MAX_CHARS };
+}
 
 export function registerDecideCommand(program: Command): void {
   const decide = program
@@ -132,6 +150,7 @@ export function registerDecideCommand(program: Command): void {
           try {
             const record = await evaluateJevFirstItem(item, provider, {
               model: opts.model,
+              ...storedBodyTruncation(item),
             });
             jevStore.upsertDecision(record);
             evaluatedRecords.push(record);

@@ -56,7 +56,19 @@ export function sanitizeUntrustedText(
   maxLength = DEFAULT_MAX_BODY,
   redactSecrets = true,
 ): string {
-  if (!raw) return "";
+  return sanitizeUntrustedTextReportingTruncation(raw, maxLength, redactSecrets).text;
+}
+
+/**
+ * Same as sanitizeUntrustedText, and also reports whether the length bound cut
+ * the text, so callers can surface truncation instead of hiding it.
+ */
+export function sanitizeUntrustedTextReportingTruncation(
+  raw: string | undefined | null,
+  maxLength = DEFAULT_MAX_BODY,
+  redactSecrets = true,
+): { text: string; truncated: boolean } {
+  if (!raw) return { text: "", truncated: false };
   let text = String(raw).replace(ANSI_PATTERN, "").replace(CONTROL_PATTERN, "");
 
   if (redactSecrets) {
@@ -68,11 +80,12 @@ export function sanitizeUntrustedText(
   // Normalize Unicode
   text = text.normalize("NFC");
 
-  if (text.length > maxLength) {
+  const truncated = text.length > maxLength;
+  if (truncated) {
     text = `${text.slice(0, maxLength)}\n[...truncated for decision context]`;
   }
 
-  return text.trim();
+  return { text: text.trim(), truncated };
 }
 
 export interface SanitizedItemState {
