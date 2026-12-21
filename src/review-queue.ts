@@ -3,6 +3,8 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import Database from "better-sqlite3";
 
+const STALE_LEASE_MESSAGE = "lease no longer held; result not applied";
+
 export type ReviewJobStatus = "queued" | "claimed" | "completed" | "failed" | "rejected_permanent" | "invalid";
 export type ReviewPriorityBand = "P0_CRITICAL" | "P1_HIGH" | "P2_MODERATE" | "P3_ROUTINE_LOCAL";
 export type ReviewItemType = "pr" | "issue";
@@ -706,9 +708,14 @@ export class DurableReviewQueue {
    * If `params.markInvalid` is true, the job status is set to "invalid" instead
    * of "completed" — used for jobs where the HTTP call succeeded but the result
    * failed post-hoc validation.
+   *
+   * Returns false without touching the job or checkpoint when the job is claimed
+   * under a different lease or is no longer queued/claimed (completed, failed,
+   * rejected, quarantined).
+   * The provider call was still made, so the usage ledger row is written either way.
    */
-  public completeJobWithCheckpoint(params: CompleteReviewJobParams): void {
-    this.runImmediate(() => {
+  public completeJobWithCheckpoint(params: CompleteReviewJobParams): boolean {
+    return this.runImmediate(() => {
       const now = params.nowMs ?? Date.now();
       const isoNow = new Date(now).toISOString();
 
@@ -718,6 +725,31 @@ export class DurableReviewQueue {
 
       if (!job) {
         throw new Error(`Job ${params.jobId} not found`);
+      }
+
+      // A queued job with no lease is accepted so callers can insert a checkpoint for
+      // work nobody holds (and an expired worker's paid result is not thrown away).
+      // Anything else must still be held under this exact lease.
+      const unclaimed = job.status === "queued" && job.lease_id === null;
+      if (!unclaimed && !this.holdsLease(job, params.accountId, params.leaseId)) {
+        this.db
+          .prepare("DELETE FROM account_leases WHERE account_id = ? AND lease_id = ?")
+          .run(params.accountId, params.leaseId);
+        this.insertLedgerRow({
+          accountId: params.accountId,
+          keyFingerprint: params.keyFingerprint,
+          provider: params.provider,
+          model: params.model,
+          jobId: job.job_id,
+          status: "success",
+          httpStatus: 200,
+          promptTokens: params.promptTokens ?? 0,
+          completionTokens: params.completionTokens ?? 0,
+          latencyMs: params.latencyMs ?? 0,
+          errorMessage: STALE_LEASE_MESSAGE,
+          recordedAt: isoNow,
+        });
+        return false;
       }
 
       const checkpointKey = `${job.repo}:${job.item_type}:${job.item_number}:${job.input_fingerprint}:${job.prompt_schema_version}`;
@@ -767,7 +799,9 @@ export class DurableReviewQueue {
         `)
         .run(finalJobStatus, isoNow, job.job_id);
 
-      this.db.prepare("DELETE FROM account_leases WHERE account_id = ?").run(params.accountId);
+      this.db
+        .prepare("DELETE FROM account_leases WHERE account_id = ? AND lease_id = ?")
+        .run(params.accountId, params.leaseId);
 
       this.db
         .prepare(`
@@ -787,6 +821,7 @@ export class DurableReviewQueue {
           params.latencyMs ?? 0,
           isoNow,
         );
+      return true;
     });
   }
 
@@ -797,9 +832,12 @@ export class DurableReviewQueue {
    * - If failureKind === 'request_rejected', immediately set status = 'rejected_permanent'
    * - If failureKind === 'auth_failed' or 'credit_exhausted', decrement attempts and reset to 'queued'
    * - If failureKind === 'rate_limited' or 'transient_error', reset to 'queued' (or 'failed' if attempts >= max_attempts)
+   *
+   * Returns false without touching the job when the caller no longer holds its
+   * lease; the failed call is still recorded in the usage ledger.
    */
-  public releaseJobOnFailure(params: ReleaseReviewJobFailureParams): void {
-    this.runImmediate(() => {
+  public releaseJobOnFailure(params: ReleaseReviewJobFailureParams): boolean {
+    return this.runImmediate(() => {
       const now = params.nowMs ?? Date.now();
       const isoNow = new Date(now).toISOString();
 
@@ -811,7 +849,27 @@ export class DurableReviewQueue {
         throw new Error(`Job ${params.jobId} not found`);
       }
 
-      this.db.prepare("DELETE FROM account_leases WHERE account_id = ?").run(params.accountId);
+      this.db
+        .prepare("DELETE FROM account_leases WHERE account_id = ? AND lease_id = ?")
+        .run(params.accountId, params.leaseId);
+
+      if (!this.holdsLease(job, params.accountId, params.leaseId)) {
+        this.insertLedgerRow({
+          accountId: params.accountId,
+          keyFingerprint: params.keyFingerprint,
+          provider: params.provider,
+          model: params.model,
+          jobId: job.job_id,
+          status: params.failureKind,
+          httpStatus: params.httpStatus ?? null,
+          promptTokens: 0,
+          completionTokens: 0,
+          latencyMs: params.latencyMs ?? 0,
+          errorMessage: `${params.errorMessage || params.failureKind} (${STALE_LEASE_MESSAGE})`,
+          recordedAt: isoNow,
+        });
+        return false;
+      }
 
       let failedAccounts: string[] = [];
       try {
@@ -871,7 +929,50 @@ export class DurableReviewQueue {
           errorMessage,
           isoNow,
         );
+      return true;
     });
+  }
+
+  /** True when the job is still claimed by this account under this exact lease. */
+  private holdsLease(job: ReviewJobRecord, accountId: string, leaseId: string): boolean {
+    return job.status === "claimed" && job.claimed_by_account === accountId && job.lease_id === leaseId;
+  }
+
+  private insertLedgerRow(row: {
+    accountId: string;
+    keyFingerprint: string;
+    provider: string;
+    model: string;
+    jobId: string;
+    status: LedgerStatus;
+    httpStatus: number | null;
+    promptTokens: number;
+    completionTokens: number;
+    latencyMs: number;
+    errorMessage: string | null;
+    recordedAt: string;
+  }): void {
+    this.db
+      .prepare(`
+        INSERT INTO account_usage_ledger (
+          account_id, key_fingerprint, provider, model, job_id, status, http_status,
+          prompt_tokens, completion_tokens, latency_ms, error_message, recorded_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        row.accountId,
+        row.keyFingerprint,
+        row.provider,
+        row.model,
+        row.jobId,
+        row.status,
+        row.httpStatus,
+        row.promptTokens,
+        row.completionTokens,
+        row.latencyMs,
+        row.errorMessage,
+        row.recordedAt,
+      );
   }
 
   /**
