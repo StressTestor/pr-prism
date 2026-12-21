@@ -25,10 +25,40 @@ pr-prism is a triage tool for repos drowning in PRs. CLI scans GitHub, embeds it
 
 ```
 src/                    # CLI tool (published to npm as prism-triage)
-  cli.ts                # CLI entry point, command definitions
+  cli.ts                # bin entry: builds the program via cli/program.ts, runs only when executed directly (isDirectRun, realpath-compared)
+  cli/
+    program.ts          # createProgram(): top-level Commander instance
+    register-commands.ts # wires every command module below onto the program
+    commands/           # one module per command: scan, dupes, rank, vision, triage, report, review, doctor, init,
+                        # stats, reset, re-embed, benchmark, compare, housekeeping, decide (jev), pipeline, maintainer
+    formatting/         # terminal + markdown renderers for reviews, reports, maintainer worklists
+    shared/             # data-dir/db path resolution (PRISM_DATA_DIR, PRISM_DB_PATH, ...), prompts, flag validation
   init.ts               # `prism init` logic: git-remote repo detect/inject + post-init verify (testable, extracted from cli)
   pipeline.ts           # orchestrates scan -> embed -> cluster -> score -> vision -> review
-  github.ts             # GraphQL + REST client, rate limiting, backoff
+  github.ts             # compatibility facade re-exporting the github/ modules (keeps the pre-v5 import path)
+  github/
+    client.ts           # GitHubClient: holds the write gate (dry-run default), delegates to graphql/ and rest/
+    retry.ts            # backoff + retry; 401 fails immediately, never retried
+    rate-limit.ts       # rate-limit tracking
+    graphql/            # paginated PR/issue queries (adaptive page size on GraphQL errors)
+    rest/               # REST fallbacks: PRs, issues, diffs, file content, labels
+    normalization/      # one shape for REST and GraphQL: PR state, closedAt, CI rollup, bot authors, closing refs, test files
+  maintainer/           # maintainer workbench: worklists, findings, deterministic draft comments, reports
+    actions.ts          # action plans + the 9-checkpoint confirmation; any unverified checkpoint keeps the action dry-run
+    pipeline.ts         # executes prepared actions through a transport; dry-run never touches a live transport
+    github-transport.ts # live transport (comment, PR review, close, label), wraps the write gate
+    mock-transport.ts   # in-memory transport for tests and previews
+    audit.ts            # append-only audit records for every attempted action
+    adapters/           # read-only adapters from store, clusters, reviews and jev decisions into worklist items
+  housekeeping/         # relationship discovery, closure verification, priority calibration, triage plan
+  decisions/            # optional jev typed-decision layer (see key patterns); off by default, advisory only
+  prioritization.ts     # deterministic ranking + escalation policy on top of scorer.ts signals
+  deep-reviewer.ts      # diff-grounded PR review and issue review schemas, untrusted input isolated in prompts
+  review/               # review model tiers, output validation + error taxonomy
+  review-queue.ts       # durable SQLite review queue: per-account single lease, checkpoints, usage ledger
+  review-scheduler.ts   # provider account profiles (REVIEW_ACCOUNT_N_* / FEATHERLESS_API_KEY_N, max 5), key fingerprints only
+  review-operations/    # v5 `review --all-open`: separate db, GET-only github reads, metadata-first reconcile,
+                        # selective evidence hydration, bounded --max-new-calls, crash recovery
   embeddings.ts         # 5 embedding providers, batch processing, dimension detection; generic openai provider honors EMBEDDING_BASE_URL (any OpenAI-compatible endpoint) + explicit EMBEDDING_DIMENSIONS for unknown models; provider-selected reduction carries a versioned vector-space identity in the config hash and a mismatched db fails closed (re-embed/reset to proceed)
   store.ts              # SQLite + sqlite-vec, schema migrations, dimension validation
   cluster.ts            # cosine similarity, BFS clustering, duplicate detection; scoreClusterItem() shared scorer
@@ -84,13 +114,15 @@ server/                 # webhook server (GitHub App)
 - **pipeline**: scan -> embed -> cluster -> score -> vision -> review. each step is independently testable
 - **multi-provider**: embedding and LLM providers are factory-created via config. zero-cost default (ollama + opencode)
 - **incremental processing**: only re-embeds new/changed items. crash-recoverable via sqlite
-- **read-only default**: every GitHub mutation (labels, comments, closes, issue creation) funnels through one `write-gate.ts` gate that defaults to dry-run. CLI writes only under `--apply-labels`; the webhook server writes only when `PRISM_APPLY=1`. `--dry-run` always wins. (Fixes the prior leak where `ensureLabelsExist` created labels even under `--dry-run`, and the server writing unconditionally.)
+- **read-only default**: every GitHub mutation (labels, comments, closes, issue creation) funnels through one `write-gate.ts` gate that defaults to dry-run. CLI writes only under `--apply-labels`; the webhook server writes only when `PRISM_APPLY=1`. `--dry-run` always wins. (Fixes the prior leak where `ensureLabelsExist` created labels even under `--dry-run`, and the server writing unconditionally.) the maintainer action layer (`src/maintainer/`) adds a second check in front of that gate: an action applies only when all 9 confirmation checkpoints are verified and apply was requested, a lost or unserialisable mode resolves to dry-run, a dry-run action never reaches a live transport, and a live write is refused unless its audit log is appendable. no CLI command constructs a live maintainer transport today; `prism maintainer prepare` only renders drafts.
 - **cross-repo**: config accepts multiple repos, dupe detection works across repo boundaries
 - **canonical selection**: one `selectCanonical()` (src/canonical.ts) picks each cluster's source of truth for the report, the starmap payload, and the live triage bot alike. issue-majority clusters resolve to the earliest report (the original bug); PR-majority ranks by lifecycle state (merged > open > closed), then a CI veto (a known-red build never outranks a same-state green sibling, before score), then quality score. the veto stops a high-scored PR with failing checks from becoming bestPick over the green fix that actually landed; only `ciStatus === "failure"` demotes, so a not-yet-reported PR is never penalized. fully deterministic - every tie bottoms out at item number - so re-runs name the same canonical. confirmed (identity) clusters override to the earliest-created rule: byte-identical dupes resolve by which-was-first, never score (a copy can outscore its original)
 - **incident awareness**: a repository-wide event (visibility flip, bulk close, migration) can close hundreds of PRs for reasons unrelated to their quality. because `selectCanonical()` ranks lifecycle state before score, those items would otherwise rank as rejections and sink below genuinely-closed siblings. `prism.config.yaml` accepts an `incidents:` list of `{start, end, reason}` windows; `store.ts` stamps `incidentClosed` onto each item at hydration via `isIncidentClosed()` (src/incident.ts), and `statePriority()` ranks an incident-closed PR as open. the raw `closedAt` is what gets persisted, never the derived flag, so correcting a mis-set window is a config edit rather than a rescan, for rows scanned since the feature landed. rows stored earlier carry no `closedAt`, and a default scan fetches open items only, so after a bulk close the affected PRs are no longer returned at all and their stored rows keep `state: open`. `prism scan --state all` is needed after each incident, not once. window bounds require an explicit UTC offset and are rejected at load if unparseable or inverted: an offset-less timestamp resolves in the host timezone, so the same config would select different items on a laptop than in CI. the server / GitHub-App path applies windows too: they are declared per repo in `{dataDir}/{owner}-{repo}/config.json` under `incidents`, validated on load (a readable config with a malformed window throws rather than silently becoming "no incident"), and passed through `openRepoDB()` into the same read-time flag. a scan fetches closed items only when that repo declares a window, since a window matches on `closedAt` and closed items otherwise cost API calls for nothing. the `cluster` block is declared in the same per-repo file (camelCase there: `botAuthors`, `includeBotAuthors`, matching that file's convention rather than the CLI yaml's snake_case) and reaches both server clustering sites plus the webhook triage matcher. the weekly digest loads that repo's config rather than a global one: it previously clustered every repo at `DEFAULT_REPO_CONFIG.similarityThreshold`, so it reported different clusters than the backlog scan for the same repo. the starmap payload carries `incidentClosed: true` (omitted when false, keeping the contract additive) so a consumer can bucket them for re-triage rather than treating them as rejected
 
 - **cluster confidence**: clustering is single-linkage (BFS over pairs >= threshold) with a centroid-refinement pass to break chained mega-clusters. because single-linkage can still chain in loosely-related members, each cluster reports both `avgSimilarity` and `minSimilarity` (lowest pairwise). the report/dupes output surfaces min as a confidence tier (high >= 90%, solid >= 80%, loose < 80%) so a low-min "loose" cluster gets eyeballed before anything is closed. avg and min are computed exactly over all pairs (no sampling), so the tier a maintainer sees is reproducible run to run
-- **typed decision layer (Phase 1)**: optional model-agnostic System One evaluation layer (`src/decisions/`). Uses TypeSafe AI's Jev (default: `jev-1.14.0`) to provide typed primitives (`Choice`, `Score`, `Noul`) with calibrated probabilities. Enforces 4 orthogonal dimensions: PR quality (`scorer.ts`), product relevance (`vision.ts`), evidence quality/completeness, and technical severity/risk. Input is sanitized against untrusted data with cryptographic SHA-256 state and rubric provenance tracking. Strictly validates responses without silent clamping; enforces trusted GitHub metadata (`item.type`) as authoritative; treats missing risk assessments as `null` with safe escalation; and provides a generic domain taxonomy with configurable overrides. Disabled by default: presence of `TYPESAFE_API_KEY` does not activate Jev unless explicitly enabled. Advisory only: model probabilities never trigger closures, approvals, rejections, or automated mutations.
+- **typed decision layer (jev)**: optional, in `src/decisions/`. Jev (`jev-1.14.0`, via `@typesafe-ai/sdk`) answers decomposed typed questions (`Choice`, `Score`, `Noul`) per item. off by default: `TYPESAFE_API_KEY` alone does nothing; `decisions.enabled: true` or `DECISION_ENABLED=true` is required and `decide evaluate` refuses otherwise. advisory only: default worklist order, report order, closure verification (deterministic evidence only) and review-queue seeding never read it; `--sort urgency` and `--jev-routing` are the explicit opt-ins. jev sees the 500-char stored body snippet (capped at 14,000) and every cut sets `isInputTruncated`. `--mock` rows are stored as `mock-<model>` because the model is part of the decision store key. outside the starmap payload and the determinism contract
+- **closure candidates**: relationship discovery emits closing references as (pr, issue). `orientClosurePair` turns that into (item to close, canonical) before `buildClosureCandidateRecord`, at every call site
+- **review budgets**: v4 queue (`--queue-db`) caps dispatched provider calls with `--max-jobs` (retries included, positive integers only), classifies provider errors by HTTP status (400/409/413/422 reject the job, 401/402/403/404 disable the account, 429 cools down, 408/5xx retry), filters at claim time, and rejects completions from a stale lease. v5 (`--all-open`) reserves budget in an IMMEDIATE transaction before each call, marks interrupted attempts uncertain until `--acknowledge-uncertain`, and keeps transient failures retryable. `--dry-run` makes no provider call on any review path, and flags a path doesn't implement fail loudly
 
 ## database
 
@@ -101,6 +133,16 @@ single SQLite database per project, managed by `store.ts`.
 | items | PRs and issues with metadata (incl. `closedAt` in `metadata_json`; no migration needed) |
 | embeddings | vector embeddings (sqlite-vec) |
 | prism_meta | config versioning, model mismatch detection |
+
+the scan db path resolves an explicit path > `PRISM_DB_PATH` > `$PRISM_DATA_DIR/prism.db` > `./data/prism.db`.
+the review workflows keep their own databases in the same data dir so they never migrate or
+reinterpret the scan store:
+
+| file | owner | tables |
+|------|-------|--------|
+| `decisions.db` (`PRISM_DECISIONS_DB_PATH`) | `decisions/decision-store.ts` | `jev_decisions` |
+| `review-queue.sqlite` (`PRISM_QUEUE_DB_PATH`) | `review-queue.ts` | `review_jobs`, `account_leases`, `review_checkpoints`, `account_usage_ledger` |
+| `review-operations-v5.sqlite` (`--operations-db`) | `review-operations/store.ts` | `v5_jobs`, `v5_current`, `v5_runs`, `v5_attempts`, `v5_leases`, `v5_sync`, `v5_events`, `v5_attempt_accounts`, `v5_control`, `v5_run_scope` |
 
 ## commands
 
@@ -114,6 +156,13 @@ npm run ci           # build + lint + typecheck + test + CLI smoke
 npm run server       # start webhook server
 ```
 
+## gotchas
+
+- **macOS temp paths in tests**: `os.tmpdir()` is `/var/folders/...` but the CLI resolves it to `/private/var/...`. tests that compare printed paths wrap the temp dir in `realpathSync`.
+- **subprocess CLI tests time out under load**: several suites spawn `dist/cli.js` with vitest's 5s default. on a loaded machine they time out and pass alone. rebuild (`npm run build`) first, since they run the built CLI.
+- **`--open-only` on an old queue**: it filters on `payload.isOpen`, which seeders write since this change. jobs seeded earlier have no `isOpen` and never match; the CLI warns when nothing matches.
+- **jev decisions written before the mock rename**: a `--mock` row from an older build is stored under the real model id and reads as a paid decision. `prism decide status` can't tell them apart; delete `decisions.db` if you ran `--mock` on an older build.
+
 ## release
 
 - tag push `v*` triggers `.github/workflows/release.yml`: verify tag == package version → `npm ci` → `npm run ci` → `npm publish --provenance` → GitHub Release with generated notes
@@ -122,4 +171,4 @@ npm run server       # start webhook server
 - the npm package excludes compiled tests (`tsconfig.build.json`); `npm run build` cleans `dist/` first so stale artifacts can't leak into a publish (the 2.0.1 orphan-file gotcha)
 - brew tap bump is manual: update `Formula/prism-triage.rb` (tarball url + sha256) in StressTestor/homebrew-tap after the GitHub Release exists
 
-last updated: 2026-07-28
+last updated: 2026-12-21
