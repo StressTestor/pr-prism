@@ -136,6 +136,32 @@ export class MaintainerActionPipeline {
     // 3. Dry-run mode execution
     const isDryRun = prepared.gate.mode === "dry-run" || this.transport.isDryRun;
     if (isDryRun) {
+      // A dry-run gate must never reach a live transport. Only a transport that is
+      // itself in dry-run mode receives the action, so it can record a preview.
+      if (!this.transport.isDryRun) {
+        const record: ActionAuditRecord = {
+          id: generateAuditId(),
+          timestamp: new Date().toISOString(),
+          repo: prepared.plan.target.repo,
+          number: prepared.plan.target.number,
+          type: prepared.plan.target.type,
+          actionKind: prepared.plan.kind,
+          dryRun: true,
+          checkpointsVerified: verifiedSteps,
+          proposedBody: prepared.plan.proposedBody,
+          result: "dry_run",
+          resultDetail: "Action not dispatched: write gate is dry-run and transport is live (no remote changes made)",
+          observedState: freshState,
+        };
+        if (auditPath) appendAuditRecord(auditPath, record);
+        return {
+          success: true,
+          dryRun: true,
+          auditRecord: record,
+          readbackState: freshState,
+        };
+      }
+
       try {
         await this.dispatchTransportAction(prepared);
       } catch (err: unknown) {
