@@ -208,7 +208,7 @@ describe("review-queue seeding ignores Jev unless --jev-routing is passed", () =
     }
   }
 
-  function planOrder(f: JevCliFixture, file: string): Array<{ number: number; group: string; band: string }> {
+  function planOrder(file: string): Array<{ number: number; group: string; band: string }> {
     const plan = JSON.parse(readFileSync(file, "utf8"));
     return plan.entries.map((e: { number: number; actionGroup: string; priorityBand: string }) => ({
       number: e.number,
@@ -277,7 +277,7 @@ describe("review-queue seeding ignores Jev unless --jev-routing is passed", () =
       const planA = await runHousekeeping(withJev, sub);
       const planB = await runHousekeeping(withoutJev, sub);
       expect(seededJobs(withJev)).toEqual(seededJobs(withoutJev));
-      expect(planOrder(withJev, planA)).toEqual(planOrder(withoutJev, planB));
+      expect(planOrder(planA)).toEqual(planOrder(planB));
     });
 
     it(`positive control: housekeeping ${sub} --seed-queue --jev-routing seeds from Jev routing`, async () => {
@@ -292,7 +292,7 @@ describe("review-queue seeding ignores Jev unless --jev-routing is passed", () =
     const planA = await runPipelineStage7(withJev);
     const planB = await runPipelineStage7(withoutJev);
     expect(seededJobs(withJev)).toEqual(seededJobs(withoutJev));
-    expect(planOrder(withJev, planA)).toEqual(planOrder(withoutJev, planB));
+    expect(planOrder(planA)).toEqual(planOrder(planB));
   });
 
   it("positive control: pipeline run stage 7 with --jev-routing seeds from Jev routing", async () => {

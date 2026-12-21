@@ -34,18 +34,6 @@ export interface ProgressReport {
 const DISCLAIMER_BANNER =
   "> Advisory data labeled [advisory] — source-backed facts labeled [source]\n> Model recommendations are advisory signals and not independently verified facts.";
 
-const URGENCY_WEIGHTS: Record<string, number> = {
-  critical: 4,
-  high: 3,
-  medium: 2,
-  low: 1,
-};
-
-function getUrgencyWeight(urgency: string | null | undefined): number {
-  if (!urgency) return 0;
-  return URGENCY_WEIGHTS[urgency.toLowerCase()] ?? 0;
-}
-
 function resolveGeneratedAt(items: MaintainerItem[], explicit?: string): string {
   if (explicit) return explicit;
   const timestamps = items
