@@ -50,11 +50,13 @@ export function registerDoctorCommand(program: Command): void {
           const rl = github.getRateLimit();
           pass("github", `Token valid (${rl.remaining}/${rl.limit} API calls remaining)`);
         } catch (e: any) {
-          if (e.status === 401) {
+          // Octokit errors carry .status; the retry wrapper rethrows 401/403 as ProviderError with .statusCode
+          const status = e.status ?? e.statusCode;
+          if (status === 401) {
             fail("github", "Token invalid or expired. Generate at https://github.com/settings/tokens");
-          } else if (e.status === 403) {
+          } else if (status === 403) {
             fail("github", "Token lacks required scopes. Needs `repo` for private repos, `public_repo` for public");
-          } else if (e.status === 404) {
+          } else if (status === 404) {
             fail("github", `Repository ${getRepos(config)[0]} not found or not accessible with this token`);
           } else {
             fail("github", e.message || "Unknown error checking GitHub token");
