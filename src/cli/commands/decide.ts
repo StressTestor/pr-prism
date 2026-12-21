@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import chalk from "chalk";
 import type { Command } from "commander";
 import ora from "ora";
+import { isJevEnabled, JEV_DISABLED_MESSAGE } from "../../decisions/activation.js";
 import { JevDecisionStore } from "../../decisions/decision-store.js";
 import { createDecisionProvider } from "../../decisions/factory.js";
 import { DEFAULT_JEV_MODEL } from "../../decisions/jev-provider.js";
@@ -40,6 +41,14 @@ export function registerDecideCommand(program: Command): void {
       }
 
       const ctx = await createPipelineContext(opts.repo, { dbPath });
+      const jevEnabled = isJevEnabled({ config: ctx.config, env: ctx.env });
+      // Dry-run makes no API calls and --mock is the offline provider, so both stay
+      // available while Jev is disabled. Anything that would reach Jev fails here,
+      // before the decisions database is created.
+      if (!opts.dryRun && !opts.mock && !jevEnabled) {
+        ctx.store.close();
+        throw new Error(JEV_DISABLED_MESSAGE);
+      }
       const decisionsDbPath = getDecisionsDatabasePath(opts.decisionsDb);
       const jevStore = new JevDecisionStore(decisionsDbPath);
 
@@ -110,11 +119,9 @@ export function registerDecideCommand(program: Command): void {
         }
 
         // Provider initialization
-        const provider = createDecisionProvider({
-          enabled: true,
-          provider: opts.mock ? "mock" : "jev",
-          model: opts.model,
-        });
+        const provider = opts.mock
+          ? createDecisionProvider({ provider: "mock", model: opts.model })
+          : createDecisionProvider({ enabled: jevEnabled, provider: "jev", model: opts.model });
 
         const spinner = ora(
           `Evaluating ${itemsToProcess.length} item(s) with Jev (${opts.mock ? "mock" : opts.model})...`,

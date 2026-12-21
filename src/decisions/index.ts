@@ -1,3 +1,4 @@
+export { assertJevEnabled, isJevEnabled, JEV_DISABLED_MESSAGE, type JevActivationSources } from "./activation.js";
 export { JevDecisionStore } from "./decision-store.js";
 export { DisabledDecisionProvider } from "./disabled-provider.js";
 export {
