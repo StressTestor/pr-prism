@@ -384,10 +384,16 @@ export async function runOperations(opts: {
   // allSettled: one worker's failure must not return control (and let the caller close the
   // database) while sibling workers still have provider calls and heartbeat timers in flight.
   const outcomes = await Promise.allSettled(accounts.map(worker));
-  store.db
-    .prepare("UPDATE v5_runs SET state=? WHERE id=?")
-    .run(signal?.aborted ? "paused" : budgetLeft() ? "stopped" : "budget_stop", runId);
   const failure = outcomes.find((o): o is PromiseRejectedResult => o.status === "rejected");
+  try {
+    // A rejected worker is recorded as failed, not as a clean stop.
+    const state = failure ? "failed" : signal?.aborted ? "paused" : budgetLeft() ? "stopped" : "budget_stop";
+    store.db.prepare("UPDATE v5_runs SET state=? WHERE id=?").run(state, runId);
+  } catch (stateError) {
+    // A broken database fails the worker and this write alike. The worker's error is
+    // the cause and is rethrown below; without one, the state write failure is the error.
+    if (!failure) throw stateError;
+  }
   if (failure) throw failure.reason;
   return store.snapshot(repo, kind);
 }
