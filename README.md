@@ -65,6 +65,11 @@ triage ─ run everything in one shot
 | `prism compare <n1> <n2>` | compare two PRs/issues for similarity |
 | `prism benchmark` | compare embedding models for quality + speed |
 | `prism reset` | wipe database and start fresh |
+| `prism housekeeping <relationships\|closures\|calibrate\|plan\|run>` | relationship discovery, evidence-tiered closure candidates, priority calibration, triage plan. never closes anything |
+| `prism maintainer <worklist\|show\|duplicates\|prepare\|report>` | maintainer workbench: worklists, item detail, draft responses (dry-run), backlog report |
+| `prism pipeline <plan\|status\|run>` | the staged scan-to-review pipeline with call/cost projection and resume |
+| `prism decide <evaluate\|show\|status>` | optional jev typed decisions (off by default, advisory only, see below) |
+| `prism review --all-open` | durable backlog review with a hard call budget (see [backlog review](#backlog-review-v5)) |
 
 ## flags
 
@@ -156,17 +161,17 @@ pr-prism includes an optional, model-agnostic **Typed Decision Layer** powered b
 
 ### key principles
 
-- **disabled by default**: pr-prism starts with zero network calls to paid inference APIs. Existing scans, duplicate clustering, ranking, and reviews are completely unchanged. The presence of `TYPESAFE_API_KEY` does **not** activate Jev; typed decisions remain disabled unless `decisions.enabled: true` in `prism.config.yaml` or `DECISION_ENABLED=true` in `.env` is explicitly configured. Normal startup makes zero TypeSafe requests.
+- **disabled by default**: pr-prism starts with zero network calls to paid inference APIs. Existing scans, duplicate clustering, ranking, and reviews are completely unchanged. The presence of `TYPESAFE_API_KEY` does **not** activate Jev; typed decisions remain disabled unless `decisions.enabled: true` in `prism.config.yaml` or `DECISION_ENABLED=true` in `.env` is explicitly configured. Normal startup makes zero TypeSafe requests. `prism decide evaluate` refuses to run while it's disabled; `--dry-run` and the offline `--mock` provider still work, and mock rows are stored under a `mock-` model name so they never overwrite a paid decision.
 - **four orthogonal dimensions**:
   1. *PR Quality*: deterministic signals from `scorer.ts` (CI status, test coverage, diff size).
   2. *Product Relevance*: semantic alignment from `vision.ts` (`VISION.md` embedding similarity).
   3. *Evidence Quality*: rubric scores assessing reproduction steps and description completeness.
   4. *Technical Severity & Risk*: rubric scores and calibrated risk nouls (security risk, breaking change).
-- **strictly advisory**: model probabilities never authorize PR closure, approval, or rejection. Low reproduction evidence routes to `needs_reproduction` or `maintainer_triage`, never automated closure. Missing or unevaluated risk assessments are explicitly represented as `null` rather than assumed zero, and unknown security risks trigger safe escalation.
+- **strictly advisory**: model probabilities never authorize PR closure, approval, or rejection. Default worklist order, report order, closure verification and review-queue seeding ignore Jev entirely; `--sort urgency` and `--jev-routing` are the explicit opt-ins. Low reproduction evidence routes to `needs_reproduction` or `maintainer_triage`, never automated closure. Missing or unevaluated risk assessments are explicitly represented as `null` rather than assumed zero, and unknown security risks trigger safe escalation.
 - **trusted metadata first**: deterministic fields already established by GitHub (such as `pr` vs `issue` type and bot status) are authoritative and consumed directly from GitHub metadata; model responses can never override `PRItem.type`.
 - **untrusted input defense & bounded limits**: contributor text is strictly sanitized and length-bounded before model evaluation:
   - Titles: bounded to 500 characters in decision context (display tables cap at 256 characters).
-  - Bodies: bounded to 16,000 characters (~4k tokens) with clean `[...truncated for decision context]` marker.
+  - Bodies: `prism scan` stores the first 500 characters of each body, so that snippet is usually all Jev sees. Bodies are capped at 14,000 characters for Jev either way. Any cut sets `isInputTruncated: true` on the stored decision, so a verdict made on partial text says so.
   - Metadata: repo (200 chars), author (100 chars), state (50 chars), labels (100 chars each).
   - Secrets: credentials and API keys matching common patterns are redacted to `[REDACTED_SECRET]`.
   - ANSI escapes and non-printable control characters are stripped; Unicode normalized (NFC).
