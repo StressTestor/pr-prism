@@ -4,7 +4,7 @@ import chalk from "chalk";
 import type { Command } from "commander";
 import ora from "ora";
 import { findDuplicateClusters } from "../../cluster.js";
-import { JevDecisionStore } from "../../decisions/decision-store.js";
+import type { JevDecisionStore } from "../../decisions/decision-store.js";
 import {
   computeIssueInputFingerprint,
   computePRInputFingerprint,
@@ -22,6 +22,7 @@ import { createPipelineContext } from "../../pipeline.js";
 import { DurableReviewQueue } from "../../review-queue.js";
 import type { PRItem } from "../../types.js";
 import { getDatabasePath, getDecisionsDatabasePath, getQueueDatabasePath } from "../shared/paths.js";
+import { openDecisionStore } from "../shared/stores.js";
 
 function ensureParentDir(filePath: string): void {
   mkdirSync(dirname(resolve(filePath)), { recursive: true });
@@ -143,13 +144,9 @@ export function registerHousekeepingCommand(program: Command): void {
       const ctx = await createPipelineContext(opts.repo, { dbPath });
       const decisionsDbPath = getDecisionsDatabasePath(opts.decisionsDb);
       let jevStore: JevDecisionStore | undefined;
-      if (existsSync(decisionsDbPath)) {
-        try {
-          jevStore = new JevDecisionStore(decisionsDbPath);
-        } catch {}
-      }
 
       try {
+        jevStore = openDecisionStore(decisionsDbPath);
         const items = ctx.store.getAllItems(ctx.repoFull) as unknown as PRItem[];
         if (items.length === 0) {
           console.log(chalk.yellow("No items found. Run 'prism scan' first."));
@@ -250,13 +247,9 @@ export function registerHousekeepingCommand(program: Command): void {
       const ctx = await createPipelineContext(opts.repo, { dbPath });
       const decisionsDbPath = getDecisionsDatabasePath(opts.decisionsDb);
       let jevStore: JevDecisionStore | undefined;
-      if (existsSync(decisionsDbPath)) {
-        try {
-          jevStore = new JevDecisionStore(decisionsDbPath);
-        } catch {}
-      }
 
       try {
+        jevStore = openDecisionStore(decisionsDbPath);
         const items = ctx.store.getAllItems(ctx.repoFull) as unknown as PRItem[];
         if (items.length === 0) {
           console.log(chalk.yellow("No items found. Run 'prism scan' first."));
@@ -330,13 +323,9 @@ export function registerHousekeepingCommand(program: Command): void {
       const decisionsDbPath = getDecisionsDatabasePath(opts.decisionsDb);
       const queueDbPath = getQueueDatabasePath(opts.queueDb);
       let jevStore: JevDecisionStore | undefined;
-      if (existsSync(decisionsDbPath)) {
-        try {
-          jevStore = new JevDecisionStore(decisionsDbPath);
-        } catch {}
-      }
 
       try {
+        jevStore = openDecisionStore(decisionsDbPath);
         const items = ctx.store.getAllItems(ctx.repoFull) as unknown as PRItem[];
         if (items.length === 0) {
           console.log(chalk.yellow("No items found. Run 'prism scan' first."));
@@ -594,13 +583,9 @@ export function registerHousekeepingCommand(program: Command): void {
       const queueDbPath = getQueueDatabasePath(opts.queueDb);
 
       let jevStore: JevDecisionStore | undefined;
-      if (existsSync(decisionsDbPath)) {
-        try {
-          jevStore = new JevDecisionStore(decisionsDbPath);
-        } catch {}
-      }
 
       try {
+        jevStore = openDecisionStore(decisionsDbPath);
         const items = ctx.store.getAllItems(ctx.repoFull) as unknown as PRItem[];
         if (items.length === 0) {
           console.log(chalk.yellow("No items found. Run 'prism scan' first."));

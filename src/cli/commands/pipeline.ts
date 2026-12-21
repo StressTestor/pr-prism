@@ -25,6 +25,7 @@ import { createPipelineContext } from "../../pipeline.js";
 import { DurableReviewQueue } from "../../review-queue.js";
 import type { PRItem } from "../../types.js";
 import { getDatabasePath, getDecisionsDatabasePath, getQueueDatabasePath } from "../shared/paths.js";
+import { openDecisionStore, openReviewQueue, requireRepo, warnSkipped } from "../shared/stores.js";
 
 function extractNoul(answer: unknown): number | undefined {
   if (!answer) return undefined;
@@ -82,18 +83,24 @@ export function registerPipelineCommand(program: Command): void {
           prCount = items.filter((i) => i.type === "pr").length;
           issueCount = items.filter((i) => i.type === "issue").length;
           ctx.store.close();
-        } catch {}
+        } catch (e) {
+          warnSkipped(`items from ${dbPath}`, e);
+        }
       }
 
       if (existsSync(decisionsDbPath)) {
+        const repo = requireRepo(opts.repo);
         try {
           const jevStore = new JevDecisionStore(decisionsDbPath);
-          const repo = opts.repo || "odysseus-dev/odysseus";
           const decisions = jevStore.getAllDecisions(repo);
           decisionsCount = decisions.length;
           pendingDecisionsCount = Math.max(0, itemsCount - decisionsCount);
           jevStore.close();
-        } catch {}
+        } catch (e) {
+          // Unknown decision coverage: assume every item is pending so the projected cost is not understated
+          pendingDecisionsCount = itemsCount;
+          warnSkipped(`decisions from ${decisionsDbPath}`, e);
+        }
       } else {
         pendingDecisionsCount = itemsCount;
       }
@@ -110,7 +117,9 @@ export function registerPipelineCommand(program: Command): void {
             .get();
           completedCheckpoints = allCheckpoints?.cnt || 0;
           queue.close();
-        } catch {}
+        } catch (e) {
+          warnSkipped(`review queue from ${queueDbPath}`, e);
+        }
       }
 
       const jevEstimatedTokens = pendingDecisionsCount * 5500;
@@ -220,15 +229,20 @@ export function registerPipelineCommand(program: Command): void {
           const ctx = await createPipelineContext(opts.repo, { dbPath });
           items = ctx.store.getAllItems(ctx.repoFull).length;
           ctx.store.close();
-        } catch {}
+        } catch (e) {
+          warnSkipped(`items from ${dbPath}`, e);
+        }
       }
 
       if (existsSync(decisionsDbPath)) {
+        const repo = requireRepo(opts.repo);
         try {
           const jevStore = new JevDecisionStore(decisionsDbPath);
-          decisions = jevStore.getAllDecisions(opts.repo || "odysseus-dev/odysseus").length;
+          decisions = jevStore.getAllDecisions(repo).length;
           jevStore.close();
-        } catch {}
+        } catch (e) {
+          warnSkipped(`decisions from ${decisionsDbPath}`, e);
+        }
       }
 
       if (existsSync(queueDbPath)) {
@@ -238,7 +252,9 @@ export function registerPipelineCommand(program: Command): void {
           queuedJobs = all.filter((j) => j.status === "queued" || j.status === "claimed").length;
           completedJobs = all.filter((j) => j.status === "completed").length;
           queue.close();
-        } catch {}
+        } catch (e) {
+          warnSkipped(`review queue from ${queueDbPath}`, e);
+        }
       }
 
       const artifacts = {
@@ -312,13 +328,9 @@ export function registerPipelineCommand(program: Command): void {
 
       const ctx = await createPipelineContext(opts.repo, { dbPath });
       let jevStore: JevDecisionStore | undefined;
-      if (existsSync(decisionsDbPath)) {
-        try {
-          jevStore = new JevDecisionStore(decisionsDbPath);
-        } catch {}
-      }
 
       try {
+        jevStore = openDecisionStore(decisionsDbPath);
         const items = ctx.store.getAllItems(ctx.repoFull) as unknown as PRItem[];
         console.log(chalk.dim(`Loaded ${items.length} item(s) from ${ctx.repoFull}\n`));
 
@@ -560,12 +572,7 @@ export function registerPipelineCommand(program: Command): void {
         // Stage 9: Maintainer Workbench & Reports
         if (fromStage <= 9 && toStage >= 9) {
           const s = ora("Stage 9: Maintainer workbench & executive report generation...").start();
-          let queue: DurableReviewQueue | undefined;
-          if (existsSync(queueDbPath)) {
-            try {
-              queue = new DurableReviewQueue(queueDbPath);
-            } catch {}
-          }
+          const queue = openReviewQueue(queueDbPath);
 
           const worklist = buildWorklist({
             store: ctx.store,
