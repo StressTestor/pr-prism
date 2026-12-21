@@ -62,6 +62,9 @@ export function registerDecideCommand(program: Command): void {
     .option("--json", "Output results as JSON")
     .action(async (numberArg: string | undefined, opts) => {
       const evalModel: string = opts.mock ? mockModelName(opts.model) : opts.model;
+      if (opts.maxItems !== undefined && !/^[1-9]\d*$/.test(String(opts.maxItems))) {
+        throw new Error(`--max-items must be a positive integer (got "${opts.maxItems}")`);
+      }
       const dbPath = getDatabasePath(opts.db);
       if (!existsSync(dbPath)) {
         console.log(chalk.yellow("Database not initialized. Run 'prism init' or 'prism scan' first."));
@@ -107,7 +110,7 @@ export function registerDecideCommand(program: Command): void {
           return;
         }
 
-        const maxItems = opts.maxItems ? parseInt(opts.maxItems, 10) : targetItems.length;
+        const maxItems = opts.maxItems !== undefined ? Number(opts.maxItems) : targetItems.length;
         const itemsToProcess = targetItems.slice(0, maxItems);
 
         // Dry-run planning

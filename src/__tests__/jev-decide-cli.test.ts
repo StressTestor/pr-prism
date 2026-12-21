@@ -631,3 +631,72 @@ describe("prism decide evaluate --mock: offline rows stay distinct from paid row
     expect(decisions.map((d) => d.provenance.model).sort()).toEqual(["jev-1.14.0", "mock-jev-1.14.0"]);
   });
 });
+
+describe("prism decide evaluate --max-items", () => {
+  let fixture: JevCliFixture;
+  let logSpy: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(() => {
+    jevCalls.length = 0;
+    logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    logSpy.mockRestore();
+    fixture?.cleanup();
+  });
+
+  it.each(["-1", "0", "abc", "1.5"])("rejects %s before any Jev call", async (value) => {
+    fixture = createJevCliFixture({
+      configYaml: "repo: fixture-owner/fixture-repo\ndecisions:\n  enabled: true\n",
+      items: [{ number: 1 }, { number: 2 }, { number: 3 }],
+    });
+    await expect(
+      runInFixture(
+        fixture,
+        () =>
+          program().parseAsync([
+            "node",
+            "prism",
+            "decide",
+            "evaluate",
+            "--all",
+            "--max-items",
+            value,
+            "--db",
+            fixture.dbPath,
+            "--decisions-db",
+            fixture.decisionsDbPath,
+          ]),
+        { TYPESAFE_API_KEY: "dummy-key" },
+      ),
+    ).rejects.toThrow(/--max-items must be a positive integer/);
+    expect(jevCalls).toHaveLength(0);
+  });
+
+  it("positive control: --max-items 2 evaluates exactly two items", async () => {
+    fixture = createJevCliFixture({
+      configYaml: "repo: fixture-owner/fixture-repo\ndecisions:\n  enabled: true\n",
+      items: [{ number: 1 }, { number: 2 }, { number: 3 }],
+    });
+    await runInFixture(
+      fixture,
+      () =>
+        program().parseAsync([
+          "node",
+          "prism",
+          "decide",
+          "evaluate",
+          "--all",
+          "--max-items",
+          "2",
+          "--db",
+          fixture.dbPath,
+          "--decisions-db",
+          fixture.decisionsDbPath,
+        ]),
+      { TYPESAFE_API_KEY: "dummy-key" },
+    );
+    expect(jevCalls).toHaveLength(2);
+  });
+});
