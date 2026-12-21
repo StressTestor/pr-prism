@@ -332,3 +332,111 @@ describe("maintainer write gate", () => {
     });
   });
 });
+
+describe("OctokitMaintainerTransport apply path", () => {
+  function fakeOctokit() {
+    const mutation = () => vi.fn(async () => ({ data: { id: 9, html_url: "https://example.invalid/x" } }));
+    return {
+      issues: {
+        createComment: mutation(),
+        update: mutation(),
+        addLabels: mutation(),
+        get: vi.fn(),
+      },
+      pulls: {
+        createReview: mutation(),
+        update: mutation(),
+        get: vi.fn(),
+      },
+    };
+  }
+
+  function applyTransport(octokit: ReturnType<typeof fakeOctokit>) {
+    return new OctokitMaintainerTransport({
+      octokit: octokit as unknown as Octokit,
+      gate: createWriteGate("apply"),
+    });
+  }
+
+  it("postComment calls issues.createComment with the body", async () => {
+    const octokit = fakeOctokit();
+    const res = await applyTransport(octokit).postComment(REPO, NUMBER, "hello");
+    expect(octokit.issues.createComment).toHaveBeenCalledExactlyOnceWith({
+      owner: "owner",
+      repo: "repo",
+      issue_number: NUMBER,
+      body: "hello",
+    });
+    expect(res.dryRun).toBe(false);
+  });
+
+  it.each([
+    "COMMENT",
+    "REQUEST_CHANGES",
+  ] as const)("submitPrReview %s calls pulls.createReview with that event", async (event) => {
+    const octokit = fakeOctokit();
+    const res = await applyTransport(octokit).submitPrReview(REPO, NUMBER, { event, body: "review body" });
+    expect(octokit.pulls.createReview).toHaveBeenCalledExactlyOnceWith({
+      owner: "owner",
+      repo: "repo",
+      pull_number: NUMBER,
+      event,
+      body: "review body",
+    });
+    expect(res.dryRun).toBe(false);
+  });
+
+  it("closeItem closes a PR through pulls.update", async () => {
+    const octokit = fakeOctokit();
+    await applyTransport(octokit).closeItem(REPO, NUMBER, "pr");
+    expect(octokit.pulls.update).toHaveBeenCalledExactlyOnceWith({
+      owner: "owner",
+      repo: "repo",
+      pull_number: NUMBER,
+      state: "closed",
+    });
+    expect(octokit.issues.update).not.toHaveBeenCalled();
+  });
+
+  it("closeItem closes an issue through issues.update", async () => {
+    const octokit = fakeOctokit();
+    await applyTransport(octokit).closeItem(REPO, NUMBER, "issue");
+    expect(octokit.issues.update).toHaveBeenCalledExactlyOnceWith({
+      owner: "owner",
+      repo: "repo",
+      issue_number: NUMBER,
+      state: "closed",
+    });
+    expect(octokit.pulls.update).not.toHaveBeenCalled();
+  });
+
+  it("applyLabel calls issues.addLabels with a single label", async () => {
+    const octokit = fakeOctokit();
+    await applyTransport(octokit).applyLabel(REPO, NUMBER, "triage");
+    expect(octokit.issues.addLabels).toHaveBeenCalledExactlyOnceWith({
+      owner: "owner",
+      repo: "repo",
+      issue_number: NUMBER,
+      labels: ["triage"],
+    });
+  });
+
+  it("a dry-run gate makes no Octokit calls for any write method", async () => {
+    const octokit = fakeOctokit();
+    const transport = new OctokitMaintainerTransport({ octokit: octokit as unknown as Octokit });
+    expect(transport.isDryRun).toBe(true);
+    await transport.postComment(REPO, NUMBER, "x");
+    await transport.submitPrReview(REPO, NUMBER, { event: "COMMENT", body: "x" });
+    await transport.closeItem(REPO, NUMBER, "issue");
+    await transport.applyLabel(REPO, NUMBER, "x");
+    for (const fn of [
+      octokit.issues.createComment,
+      octokit.issues.update,
+      octokit.issues.addLabels,
+      octokit.pulls.createReview,
+      octokit.pulls.update,
+    ]) {
+      expect(fn).not.toHaveBeenCalled();
+    }
+  });
+});
