@@ -12,7 +12,8 @@ export * from "./adapters/store-adapter.js";
 export * from "./audit.js";
 export * from "./drafts.js";
 export * from "./findings.js";
-export * from "./github-transport.js";
+// Types only: the live Octokit transport stays internal so the package never hands out a write path.
+export type { LabelResult, MaintainerGitHubTransport } from "./github-transport.js";
 export * from "./mock-transport.js";
 export * from "./reports.js";
 export * from "./types.js";

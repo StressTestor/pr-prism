@@ -1,4 +1,4 @@
-import { createWriteGate, resolveWriteMode, type WriteGate, type WriteMode } from "../write-gate.js";
+import { createWriteGate, type WriteGate, type WriteMode } from "../write-gate.js";
 
 export type MaintainerActionKind =
   | "post_comment"
@@ -204,8 +204,9 @@ export function prepareAction(
   const unmetCheckpoints = checkpoints.filter((c) => !c.verified);
   const blockers = unmetCheckpoints.map((c) => `Step ${c.step}: ${c.description}`);
 
-  // Determine requested mode; defaults to dry-run
-  const requestedMode = opts?.mode ?? resolveWriteMode();
+  // Apply must be requested explicitly. The ambient PRISM_APPLY / PRISM_WRITE opt-in
+  // belongs to the label and server paths and must not arm maintainer actions.
+  const requestedMode: WriteMode = opts?.mode ?? "dry-run";
 
   // Invariant: prepareAction ALWAYS creates gate in dry-run unless all 9 checkpoints are verified
   const effectiveMode: WriteMode = allVerified && requestedMode === "apply" && plan.requiresWrite ? "apply" : "dry-run";
