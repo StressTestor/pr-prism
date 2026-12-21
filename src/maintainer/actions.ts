@@ -130,6 +130,27 @@ export function isReadyToExecute(prepared: PreparedAction): boolean {
 }
 
 /**
+ * Read the write mode the caller requested when the action was prepared.
+ * The marker is a module-private Symbol, so it is absent on actions that were
+ * serialized or built by hand. A missing marker resolves to dry-run.
+ */
+function requestedModeOf(prepared: PreparedAction): WriteMode {
+  return (prepared as InternalPreparedAction)[REQUESTED_MODE] ?? "dry-run";
+}
+
+/**
+ * Resolve the write mode a prepared action may actually run in, recomputed from
+ * the requested mode, the checkpoints and requiresWrite rather than trusting the
+ * gate object carried on the action. Returns "apply" only when the action was
+ * prepared in apply mode, all 9 checkpoints are verified and it requires a write.
+ */
+export function resolvePreparedWriteMode(prepared: PreparedAction): WriteMode {
+  return isReadyToExecute(prepared) && requestedModeOf(prepared) === "apply" && prepared.plan.requiresWrite
+    ? "apply"
+    : "dry-run";
+}
+
+/**
  * Prepare a maintainer action plan.
  *
  * Invariants:
@@ -230,8 +251,8 @@ export function verifyCheckpoint(prepared: PreparedAction, step: number): Prepar
   const allVerified = newCheckpoints.length === 9 && newCheckpoints.every((c) => c.verified);
   const blockers = newCheckpoints.filter((c) => !c.verified).map((c) => `Step ${c.step}: ${c.description}`);
 
-  const internal = prepared as InternalPreparedAction;
-  const requestedMode: WriteMode = internal[REQUESTED_MODE] ?? (prepared.plan.requiresWrite ? "apply" : "dry-run");
+  // A missing requested mode (e.g. after a JSON round trip) must never unlock apply.
+  const requestedMode = requestedModeOf(prepared);
 
   // Invariant: gate is dry-run unless all 9 checkpoints are verified
   const effectiveMode: WriteMode =

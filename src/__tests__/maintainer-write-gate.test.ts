@@ -234,4 +234,42 @@ describe("maintainer write gate", () => {
       expect(log[0].checkpointsVerified).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
     });
   });
+
+  describe("missing requested mode resolves to dry-run", () => {
+    it("a JSON round trip of a dry-run action does not unlock apply when checkpoints are verified", () => {
+      const prepared = prepareAction(planFor("post_comment"), { mode: "dry-run" });
+      const roundTripped = JSON.parse(JSON.stringify(prepared)) as PreparedAction;
+
+      const verified = verifyAll(roundTripped);
+
+      expect(verified.gate.mode).toBe("dry-run");
+    });
+
+    it("a JSON round-tripped dry-run action makes zero writes on a live transport", async () => {
+      const transport = liveTransport();
+      const pipeline = new MaintainerActionPipeline(transport, { auditPath });
+      const prepared = prepareAction(planFor("close_item"), { mode: "dry-run" });
+
+      const verified = verifyAll(JSON.parse(JSON.stringify(prepared)) as PreparedAction);
+      const result = await pipeline.execute(verified);
+
+      expect(writeCalls(transport)).toEqual([]);
+      expect(result.dryRun).toBe(true);
+    });
+
+    it("execute does not trust a serialized apply gate that lost its requested mode", async () => {
+      const transport = liveTransport();
+      const pipeline = new MaintainerActionPipeline(transport, { auditPath });
+      const verified = prepareVerified("close_item", "apply");
+      expect(verified.gate.mode).toBe("apply");
+
+      const roundTripped = JSON.parse(JSON.stringify(verified)) as PreparedAction;
+      expect(roundTripped.gate.mode).toBe("apply");
+      const result = await pipeline.execute(roundTripped);
+
+      expect(writeCalls(transport)).toEqual([]);
+      expect(result.dryRun).toBe(true);
+      expect(readAuditLog(auditPath).map((r) => r.result)).toEqual(["dry_run"]);
+    });
+  });
 });

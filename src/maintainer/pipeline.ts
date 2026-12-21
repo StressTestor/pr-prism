@@ -4,6 +4,7 @@ import {
   isReadyToExecute,
   type PreparedAction,
   prepareAction,
+  resolvePreparedWriteMode,
   validateNotStale,
   verifyCheckpoint,
 } from "./actions.js";
@@ -134,7 +135,10 @@ export class MaintainerActionPipeline {
     }
 
     // 3. Dry-run mode execution
-    const isDryRun = prepared.gate.mode === "dry-run" || this.transport.isDryRun;
+    // The carried gate alone is not trusted: the mode is recomputed from the
+    // requested mode and checkpoints, and both must agree on apply.
+    const isDryRun =
+      resolvePreparedWriteMode(prepared) === "dry-run" || prepared.gate.mode === "dry-run" || this.transport.isDryRun;
     if (isDryRun) {
       // A dry-run gate must never reach a live transport. Only a transport that is
       // itself in dry-run mode receives the action, so it can record a preview.
