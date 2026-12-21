@@ -14,6 +14,7 @@
  * 7. Ready for maintainer (READY_FOR_MAINTAINER, default)
  */
 
+import type { JevFirstDecisionRecord } from "../decisions/triage-v2.js";
 import type { PRItem } from "../types.js";
 
 export const TRIAGE_PLAN_SCHEMA_VERSION = "1.0.0";
@@ -338,4 +339,39 @@ export function buildTriagePlan(
  */
 export function exportTriagePlanJson(plan: TriagePlan): string {
   return JSON.stringify(plan, null, 2);
+}
+
+export interface JevReviewSignal {
+  signal: "LIGHT_REVIEW" | "INTERMEDIATE_REVIEW" | "COMPLEX_REVIEW_NEEDED" | "MAINTAINER_DECISION";
+  reasons: string[];
+}
+
+/**
+ * Advisory review signal from a Jev decision, used only when routing is opted in
+ * with --jev-routing. Jev emits complexity tiers simple | moderate | complex; the
+ * low/routine/medium/high spellings are accepted for older stored rows.
+ * Returns undefined when the decision does not point at any review tier.
+ */
+export function jevReviewSignal(decision: JevFirstDecisionRecord): JevReviewSignal | undefined {
+  const route = decision.routing.advisoryRoute as string;
+  const comp = decision.derived?.complexityTier as string | undefined;
+  if (route === "documentation_only" || comp === "simple" || comp === "routine" || comp === "low") {
+    return { signal: "LIGHT_REVIEW", reasons: ["Low review complexity, routine change"] };
+  }
+  if (comp === "moderate" || comp === "medium") {
+    return {
+      signal: "INTERMEDIATE_REVIEW",
+      reasons: ["Non-trivial complexity, requires bounded intermediate review"],
+    };
+  }
+  if (route === "expert_investigation" || comp === "complex" || comp === "high") {
+    return {
+      signal: "COMPLEX_REVIEW_NEEDED",
+      reasons: ["High complexity change, warrants deep architectural evaluation"],
+    };
+  }
+  if (decision.routing.escalateToDeepReview || route === "security_escalation" || route === "maintainer_triage") {
+    return { signal: "MAINTAINER_DECISION", reasons: [...(decision.routing.escalationReasons || [])] };
+  }
+  return undefined;
 }

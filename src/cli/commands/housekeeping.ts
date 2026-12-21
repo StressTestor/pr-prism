@@ -18,7 +18,12 @@ import {
 } from "../../housekeeping/closure-verification.js";
 import { calibrateItem } from "../../housekeeping/priority-calibration.js";
 import { discoverRelationshipCandidates } from "../../housekeeping/relationship-discovery.js";
-import { buildTriagePlan, exportTriagePlanJson, type TriagePlanInputEntry } from "../../housekeeping/triage-plan.js";
+import {
+  buildTriagePlan,
+  exportTriagePlanJson,
+  jevReviewSignal,
+  type TriagePlanInputEntry,
+} from "../../housekeeping/triage-plan.js";
 import { createPipelineContext } from "../../pipeline.js";
 import { DurableReviewQueue } from "../../review-queue.js";
 import type { PRItem } from "../../types.js";
@@ -389,24 +394,10 @@ export function registerHousekeepingCommand(program: Command): void {
             actionSignal = "CLOSE_CANDIDATE";
             reasons.push(closureNote || "Deterministic verification criteria met");
           } else if (decision) {
-            const route = decision.routing.advisoryRoute;
-            const comp = decision.derived?.complexityTier as string | undefined;
-            if (route === "documentation_only" || comp === "routine" || comp === "low") {
-              actionSignal = "LIGHT_REVIEW";
-              reasons.push("Low review complexity, routine change");
-            } else if (comp === "moderate" || comp === "medium") {
-              actionSignal = "INTERMEDIATE_REVIEW";
-              reasons.push("Non-trivial complexity, requires bounded intermediate review");
-            } else if (route === "expert_investigation" || comp === "complex" || comp === "high") {
-              actionSignal = "COMPLEX_REVIEW_NEEDED";
-              reasons.push("High complexity change, warrants deep architectural evaluation");
-            } else if (
-              decision.routing.escalateToDeepReview ||
-              route === "security_escalation" ||
-              route === "maintainer_triage"
-            ) {
-              actionSignal = "MAINTAINER_DECISION";
-              reasons.push(...(decision.routing.escalationReasons || []));
+            const jevSignal = jevReviewSignal(decision);
+            if (jevSignal) {
+              actionSignal = jevSignal.signal;
+              reasons.push(...jevSignal.reasons);
             }
           }
 
@@ -680,24 +671,10 @@ export function registerHousekeepingCommand(program: Command): void {
             actionSignal = "CLOSE_CANDIDATE";
             reasons.push(closureNote || "Deterministic verification criteria met");
           } else if (decision) {
-            const route = decision.routing.advisoryRoute;
-            const comp = decision.derived?.complexityTier as string | undefined;
-            if (route === "documentation_only" || comp === "routine" || comp === "low") {
-              actionSignal = "LIGHT_REVIEW";
-              reasons.push("Low review complexity, routine change");
-            } else if (comp === "moderate" || comp === "medium") {
-              actionSignal = "INTERMEDIATE_REVIEW";
-              reasons.push("Non-trivial complexity, requires bounded intermediate review");
-            } else if (route === "expert_investigation" || comp === "complex" || comp === "high") {
-              actionSignal = "COMPLEX_REVIEW_NEEDED";
-              reasons.push("High complexity change, warrants deep architectural evaluation");
-            } else if (
-              decision.routing.escalateToDeepReview ||
-              route === "security_escalation" ||
-              route === "maintainer_triage"
-            ) {
-              actionSignal = "MAINTAINER_DECISION";
-              reasons.push(...(decision.routing.escalationReasons || []));
+            const jevSignal = jevReviewSignal(decision);
+            if (jevSignal) {
+              actionSignal = jevSignal.signal;
+              reasons.push(...jevSignal.reasons);
             }
           }
 
