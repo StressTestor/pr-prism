@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { computeCredentialFingerprint } from "./decisions/triage-v2.js";
 import { classifyFetchError, classifyHttpError, sanitizeProviderMessage } from "./errors.js";
+import { assertOneAccountPerEndpoint } from "./review/account-policy.js";
 import { DEFAULT_FEATHERLESS_TIERS, type ReviewTier, resolveTierFromModelId } from "./review/model-registry.js";
 import { ReviewValidationError, validateReviewResult } from "./review/validation-error.js";
 import type { ClaimedReviewJob, DurableReviewQueue, ReviewClaimFilter } from "./review-queue.js";
@@ -238,8 +239,17 @@ export function loadMultiAccountProfilesFromEnv(env: NodeJS.ProcessEnv = process
       `Configuration error: Exceeded maximum allowed provider accounts (${MAX_PROVIDER_ACCOUNTS}). Got ${profiles.length}.`,
     );
   }
+  assertOneAccountPerEndpoint(profiles.map((p) => ({ id: p.accountId, endpoint: profileBaseUrl(p) })));
 
   return profiles;
+}
+
+/** The base URL a profile's requests go to, applying the provider default. */
+export function profileBaseUrl(profile: ReviewAccountProfile): string {
+  return (
+    profile.baseUrl ||
+    (profile.provider === "featherless" ? "https://api.featherless.ai/v1" : "https://api.openai.com/v1")
+  );
 }
 
 /**
@@ -525,9 +535,7 @@ export async function verifyAccountsIndependently(
           latencyMs,
         });
       } else {
-        const baseUrl =
-          profile.baseUrl ||
-          (profile.provider === "featherless" ? "https://api.featherless.ai/v1" : "https://api.openai.com/v1");
+        const baseUrl = profileBaseUrl(profile);
 
         const resp = await fetch(`${baseUrl}/chat/completions`, {
           method: "POST",
@@ -757,9 +765,7 @@ export class MultiProviderReviewScheduler {
     finishReason?: string | null;
     recordedModelId?: string | null;
   }> {
-    const baseUrl =
-      profile.baseUrl ||
-      (profile.provider === "featherless" ? "https://api.featherless.ai/v1" : "https://api.openai.com/v1");
+    const baseUrl = profileBaseUrl(profile);
 
     const model = profile.model || (profile.provider === "featherless" ? "zai-org/GLM-5.3-Flash" : "gpt-4o-mini");
 

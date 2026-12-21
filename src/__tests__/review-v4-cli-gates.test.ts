@@ -186,6 +186,8 @@ describe("--dry-run makes no provider call on the legacy path", () => {
 describe("--verify-accounts --dry-run lists accounts without probing", () => {
   it("sends no ping and shows fingerprints", async () => {
     process.env.REVIEW_ACCOUNT_1_KEY = "fake-account-key-1";
+    // one account per provider endpoint: the second account is on a different provider
+    process.env.REVIEW_ACCOUNT_2_PROVIDER = "openai";
     process.env.REVIEW_ACCOUNT_2_KEY = "fake-account-key-2";
     await run("--verify-accounts", "--dry-run", "--json");
     expect(fetchSpy).not.toHaveBeenCalled();

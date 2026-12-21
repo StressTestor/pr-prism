@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { z } from "zod";
 import { getDataDir } from "../cli/shared/paths.js";
+import { assertOneAccountPerEndpoint } from "../review/account-policy.js";
 import { hash, type Kind } from "./contracts.js";
 import { OperationsGitHub } from "./github.js";
 import { paidModel, reconcile, runOperations } from "./runner.js";
@@ -43,7 +44,14 @@ const accountSchema = z
       .strict(),
   )
   .min(1)
-  .max(3);
+  .max(3)
+  .superRefine((accounts, ctx) => {
+    try {
+      assertOneAccountPerEndpoint(accounts);
+    } catch (e) {
+      ctx.addIssue({ code: "custom", message: e instanceof Error ? e.message : String(e) });
+    }
+  });
 export async function operationsCLI(opts: any) {
   if (opts.type !== "pr" && opts.type !== "issue") throw new Error("--type must be pr or issue");
   if (!opts.repo) throw new Error("--repo owner/repo is required for V5 operations");
