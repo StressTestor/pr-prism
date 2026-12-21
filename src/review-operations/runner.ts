@@ -11,6 +11,7 @@ import {
   modelFingerprint,
   PROMPT,
   type Source,
+  type State,
   validateResult,
 } from "./contracts.js";
 import { coverageManifest, coverageProblems } from "./integrity.js";
@@ -157,6 +158,20 @@ function exportDraft(dir: string, job: Job, snapshot: unknown) {
     `# Unverified ${job.kind} #${job.number}\n\nEvidence: ${job.fingerprint}\n\nIndependent source/test verification and fresh remote checks required.\n\n\`\`\`json\n${JSON.stringify(snapshot, null, 2)}\n\`\`\`\n`,
   );
 }
+// A job that keeps failing transiently (including paid provider 5xx/429 attempts) is retried in
+// later runs at most this many times per evidence version, then marked failed/retry_limit.
+export const MAX_TRANSIENT_FAILURES = 3;
+function transientFailure(error: unknown, paid: boolean): boolean {
+  if (!(error instanceof Error)) return false;
+  // A paid attempt that timed out or hit a network error is "uncertain", handled before this check.
+  if (paid) return /^Provider HTTP (408|429|5\d\d)\b/.test(error.message);
+  return (
+    /AbortError|TimeoutError|TypeError/.test(error.name) ||
+    /GitHub read failed \(5\d\d\)|fetch failed|network|timeout|ECONNRESET|ETIMEDOUT|EAI_AGAIN|changed during evidence collection|moved during evidence fetch/i.test(
+      error.message,
+    )
+  );
+}
 export async function runOperations(opts: {
   store: OperationsStore;
   source: Source;
@@ -193,11 +208,15 @@ export async function runOperations(opts: {
     }
     return true;
   }
+  // Item numbers no worker should claim again during this run (e.g. after a transient failure).
+  const excluded = new Set<number>();
+  // Set on a GitHub cooldown: every evidence read would fail until it ends, so stop claiming.
+  let githubCooldown = false;
   const worker = async (account: Account) => {
     const owner = randomUUID();
     let leaseLost = false;
-    while (!leaseLost && !signal?.aborted && budgetLeft()) {
-      const job = store.claim(repo, kind, owner);
+    while (!leaseLost && !githubCooldown && !signal?.aborted && budgetLeft()) {
+      const job = store.claim(repo, kind, owner, [...excluded]);
       if (!job) break;
       const heartbeat = setInterval(() => store.heartbeat(owner), 10000);
       let attempt: string | undefined;
@@ -321,12 +340,20 @@ export async function runOperations(opts: {
           }
         }
         // HTTP/schema failures have a known local outcome. Timeouts/cancellation may have reached the provider.
-        store.ownedSet(
-          job.id,
-          owner,
-          uncertain || signal?.aborted ? "paused" : "failed",
-          uncertain ? "uncertain_request" : attempt ? "provider_or_schema_failure" : "remote_or_export_failure",
-        );
+        let next: [State, string];
+        if (uncertain) next = ["paused", "uncertain_request"];
+        else if (signal?.aborted) next = ["paused", "cancelled"];
+        else if (retryAt) {
+          githubCooldown = true;
+          next = ["partial", "github_cooldown"];
+        } else if (transientFailure(error, Boolean(attempt)))
+          next =
+            store.transientFailures(job.id) + 1 >= MAX_TRANSIENT_FAILURES
+              ? ["failed", "retry_limit"]
+              : ["partial", "transient_failure"];
+        else next = ["failed", attempt ? "provider_or_schema_failure" : "remote_or_export_failure"];
+        excluded.add(job.number);
+        store.ownedSet(job.id, owner, ...next);
         break;
       } finally {
         clearInterval(heartbeat);

@@ -24,6 +24,15 @@ export class LeaseLostError extends Error {
     this.name = "LeaseLostError";
   }
 }
+// Partial jobs with these reasons are claimable again; any other partial reason needs new evidence.
+export const RESUMABLE_PARTIAL_REASONS = [
+  "budget_stop",
+  "account_or_worker_busy",
+  "recovered_checkpoint",
+  "transient_failure",
+  "github_cooldown",
+] as const;
+const resumableSql = RESUMABLE_PARTIAL_REASONS.map((r) => `'${r}'`).join(",");
 export class OperationsStore {
   readonly db: Database.Database;
   constructor(file: string, readonly = false) {
@@ -145,16 +154,16 @@ export class OperationsStore {
     if (run.budget !== budget) throw new Error("Resumed run budget must match original budget");
     this.db.prepare("UPDATE v5_runs SET state='running' WHERE id=?").run(id);
   }
-  claim(repo: string, kind: Kind, owner: string): Job | undefined {
+  claim(repo: string, kind: Kind, owner: string, exclude: readonly number[] = []): Job | undefined {
     return this.db
       .transaction(() => {
         const now = Date.now();
         this.recover(repo, kind, now);
         const job = this.db
           .prepare(
-            "SELECT * FROM v5_jobs WHERE repo=? AND kind=? AND (state='pending' OR (state='partial' AND reason IN ('budget_stop','account_or_worker_busy','recovered_checkpoint'))) AND owner IS NULL AND NOT EXISTS (SELECT 1 FROM v5_jobs live WHERE live.repo=v5_jobs.repo AND live.kind=v5_jobs.kind AND live.number=v5_jobs.number AND live.owner IS NOT NULL AND live.expires>?) AND id IN (SELECT id FROM v5_current WHERE repo=v5_jobs.repo AND kind=v5_jobs.kind) ORDER BY number,id LIMIT 1",
+            `SELECT * FROM v5_jobs WHERE repo=? AND kind=? AND (state='pending' OR (state='partial' AND reason IN (${resumableSql}))) AND number NOT IN (SELECT value FROM json_each(?)) AND owner IS NULL AND NOT EXISTS (SELECT 1 FROM v5_jobs live WHERE live.repo=v5_jobs.repo AND live.kind=v5_jobs.kind AND live.number=v5_jobs.number AND live.owner IS NOT NULL AND live.expires>?) AND id IN (SELECT id FROM v5_current WHERE repo=v5_jobs.repo AND kind=v5_jobs.kind) ORDER BY number,id LIMIT 1`,
           )
-          .get(repo, kind, now) as Job | undefined;
+          .get(repo, kind, JSON.stringify(exclude), now) as Job | undefined;
         if (job)
           this.db
             .prepare("UPDATE v5_jobs SET owner=?,expires=?,state='active' WHERE id=?")
@@ -216,6 +225,16 @@ export class OperationsStore {
             .run(a.job);
       })
       .immediate();
+  }
+  // Transient failures already recorded for this evidence version (cooldowns are not counted).
+  transientFailures(id: string): number {
+    return (
+      this.db
+        .prepare(
+          "SELECT COUNT(*) n FROM v5_events WHERE job=? AND kind='partial' AND json_extract(value,'$.reason')='transient_failure'",
+        )
+        .get(id) as { n: number }
+    ).n;
   }
   ownedSet(id: string, owner: string, state: State, reason: string | null = null) {
     return this.db
@@ -400,8 +419,7 @@ export class OperationsStore {
       (j) =>
         j.state === "pending" ||
         j.state === "active" ||
-        (j.state === "partial" &&
-          ["budget_stop", "account_or_worker_busy", "recovered_checkpoint"].includes(j.reason ?? "")),
+        (j.state === "partial" && (RESUMABLE_PARTIAL_REASONS as readonly string[]).includes(j.reason ?? "")),
     );
     const minimumBatches = known.reduce(
       (n, j) =>

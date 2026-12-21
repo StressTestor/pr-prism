@@ -207,3 +207,114 @@ describe("Worker lease loss", () => {
     expect(jobsOf(store)[0]).toMatchObject({ state: "partial", reason: "recovered_checkpoint" });
   });
 });
+
+describe("Transient failure retry", () => {
+  const ok: Model = async () => ({ value: answer });
+  it.each(["Provider HTTP 503", "Provider HTTP 429"])("retries a job after %s in a later run", async (message) => {
+    const { store, dir } = setup();
+    store.put(evidence(1));
+    let calls = 0;
+    await run(store, dir, sourceOf(evidence), async () => {
+      calls++;
+      throw new Error(message);
+    });
+    expect(calls).toBe(1);
+    expect(jobsOf(store)[0]).toMatchObject({ state: "partial", reason: "transient_failure" });
+    expect(store.db.prepare("SELECT state FROM v5_attempts").all()).toEqual([{ state: "failed" }]);
+    await run(store, dir, sourceOf(evidence), ok, { runId: "second" });
+    expect(store.snapshot(repo, "pr").counts.completed_current).toBe(1);
+  });
+
+  it("does not let a sibling re-claim a transiently failed job in the same run", async () => {
+    const { store, dir } = setup();
+    store.put(evidence(1));
+    let calls = 0;
+    await run(
+      store,
+      dir,
+      sourceOf(evidence),
+      async () => {
+        calls++;
+        throw new Error("Provider HTTP 502");
+      },
+      { accounts: [account("a"), account("b"), account("c")] },
+    );
+    expect(calls).toBe(1);
+  });
+
+  it("caps paid retries per job and then fails it permanently", async () => {
+    const { store, dir } = setup();
+    store.put(evidence(1));
+    let calls = 0;
+    const broken: Model = async () => {
+      calls++;
+      throw new Error("Provider HTTP 500");
+    };
+    for (let i = 0; i < 6; i++) await run(store, dir, sourceOf(evidence), broken, { runId: `r${i}` });
+    expect(calls).toBe(3);
+    expect(jobsOf(store)[0]).toMatchObject({ state: "failed", reason: "retry_limit" });
+  });
+
+  it("keeps permanent provider failures failed", async () => {
+    const { store, dir } = setup();
+    store.put(evidence(1));
+    let calls = 0;
+    const denied: Model = async () => {
+      calls++;
+      throw new Error("Provider HTTP 401");
+    };
+    await run(store, dir, sourceOf(evidence), denied);
+    await run(store, dir, sourceOf(evidence), denied, { runId: "second" });
+    expect(calls).toBe(1);
+    expect(jobsOf(store)[0]).toMatchObject({ state: "failed", reason: "provider_or_schema_failure" });
+  });
+
+  it("parks GitHub cooldowns without counting them and stops all workers from claiming", async () => {
+    const { store, dir } = setup();
+    for (let n = 1; n <= 4; n++) store.put(evidence(n));
+    let gets = 0;
+    let cooling = true;
+    const source = sourceOf((n) => {
+      gets++;
+      if (cooling)
+        throw Object.assign(new Error("GitHub rate/permission limit (403); cooldown"), { retryAt: Date.now() + 60000 });
+      return evidence(n);
+    });
+    await run(store, dir, source, ok, { accounts: [account("a"), account("b")] });
+    expect(gets).toBeLessThanOrEqual(2);
+    expect(jobsOf(store).filter((j) => j.state === "partial" && j.reason === "github_cooldown").length).toBe(gets);
+    // Cooldowns are systemic, not the item's fault: many of them never exhaust the retry cap.
+    for (let i = 0; i < 4; i++) await run(store, dir, source, ok, { runId: `cool${i}` });
+    cooling = false;
+    await run(store, dir, source, ok, { runId: "after" });
+    expect(store.snapshot(repo, "pr").counts.completed_current).toBe(4);
+  });
+
+  it("retries GitHub server errors seen before any paid call", async () => {
+    const { store, dir } = setup();
+    store.put(evidence(1));
+    let fail = true;
+    const source = sourceOf((n) => {
+      if (fail) throw new Error("GitHub read failed (502); inventory is incomplete");
+      return evidence(n);
+    });
+    await run(store, dir, source, ok);
+    expect(jobsOf(store)[0]).toMatchObject({ state: "partial", reason: "transient_failure" });
+    fail = false;
+    await run(store, dir, source, ok, { runId: "second" });
+    expect(store.snapshot(repo, "pr").counts.completed_current).toBe(1);
+  });
+
+  it("marks a job cancelled before any paid call as recoverable", async () => {
+    const { store, dir } = setup();
+    store.put(evidence(1));
+    const controller = new AbortController();
+    const source = sourceOf(() => {
+      controller.abort();
+      throw new DOMException("aborted", "AbortError");
+    });
+    await run(store, dir, source, ok, { signal: controller.signal });
+    expect(jobsOf(store)[0]).toMatchObject({ state: "paused", reason: "cancelled" });
+    expect(store.recover(repo, "pr").resumed).toBe(1);
+  });
+});
