@@ -28,17 +28,6 @@ function ensureParentDir(filePath: string): void {
   mkdirSync(dirname(resolve(filePath)), { recursive: true });
 }
 
-function extractNoul(answer: unknown): number | undefined {
-  if (!answer) return undefined;
-  if (typeof answer === "number") return answer;
-  if (typeof answer === "object") {
-    const a = answer as any;
-    if (typeof a.noul === "number") return a.noul;
-    if (typeof a.score === "number") return a.score;
-  }
-  return undefined;
-}
-
 export function registerHousekeepingCommand(program: Command): void {
   const housekeeping = program
     .command("housekeeping")
@@ -181,8 +170,6 @@ export function registerHousekeepingCommand(program: Command): void {
             (sourceItem.type as "pr" | "issue") || "pr",
             sourceItem.number,
           );
-          const dupNoul = extractNoul(jevDecision?.rawAnswers?.duplicate_candidate);
-          const resNoul = extractNoul(jevDecision?.rawAnswers?.already_resolved_candidate);
 
           const record = buildClosureCandidateRecord(sourceItem, targetItem, {
             embeddingSimilarity: rel.embeddingSimilarity ?? null,
@@ -190,8 +177,6 @@ export function registerHousekeepingCommand(program: Command): void {
               rel.evidenceTier === "DETERMINISTIC" || rel.evidenceFactors.includes("closes_reference"),
             jevDecision: jevDecision
               ? {
-                  duplicateCandidateNoul: dupNoul,
-                  alreadyResolvedNoul: resNoul,
                   confidence: jevDecision.classification.categoryConfidence ?? undefined,
                   model: jevDecision.provenance.model,
                 }
@@ -358,8 +343,6 @@ export function registerHousekeepingCommand(program: Command): void {
             (sourceItem.type as "pr" | "issue") || "pr",
             sourceItem.number,
           );
-          const dupNoul = extractNoul(decision?.rawAnswers?.duplicate_candidate);
-          const resNoul = extractNoul(decision?.rawAnswers?.already_resolved_candidate);
 
           const record = buildClosureCandidateRecord(sourceItem, targetItem, {
             embeddingSimilarity: rel.embeddingSimilarity ?? null,
@@ -367,8 +350,6 @@ export function registerHousekeepingCommand(program: Command): void {
               rel.evidenceTier === "DETERMINISTIC" || rel.evidenceFactors.includes("closes_reference"),
             jevDecision: decision
               ? {
-                  duplicateCandidateNoul: dupNoul,
-                  alreadyResolvedNoul: resNoul,
                   confidence: decision.classification.categoryConfidence ?? undefined,
                   model: decision.provenance.model,
                 }
@@ -619,8 +600,6 @@ export function registerHousekeepingCommand(program: Command): void {
             (sourceItem.type as "pr" | "issue") || "pr",
             sourceItem.number,
           );
-          const dupNoul = extractNoul(decision?.rawAnswers?.duplicate_candidate);
-          const resNoul = extractNoul(decision?.rawAnswers?.already_resolved_candidate);
 
           const record = buildClosureCandidateRecord(sourceItem, targetItem, {
             embeddingSimilarity: rel.embeddingSimilarity ?? null,
@@ -628,8 +607,6 @@ export function registerHousekeepingCommand(program: Command): void {
               rel.evidenceTier === "DETERMINISTIC" || rel.evidenceFactors.includes("closes_reference"),
             jevDecision: decision
               ? {
-                  duplicateCandidateNoul: dupNoul,
-                  alreadyResolvedNoul: resNoul,
                   confidence: decision.classification.categoryConfidence ?? undefined,
                   model: decision.provenance.model,
                 }

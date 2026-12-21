@@ -255,8 +255,8 @@ describe("Housekeeping Closure Verification", () => {
     expect(record.closureVerified).toBe(false);
   });
 
-  // 8. closureVerified = true only with ALL criteria: merged canonical + closing edge + jev noul >= 0.8 + empty missingEvidence
-  it("8. closureVerified = true only with ALL criteria: merged canonical + closing edge + jev noul >= 0.8 + empty missingEvidence", () => {
+  // 8. closureVerified = true only with ALL deterministic criteria: merged canonical + closing edge + empty missingEvidence
+  it("8. closureVerified = true only with ALL deterministic criteria: merged canonical + closing edge + empty missingEvidence", () => {
     const issue = createMockItem({
       number: 901,
       type: "issue",
@@ -280,12 +280,12 @@ describe("Housekeeping Closure Verification", () => {
     expect(verifiedRecord.missingEvidence).toHaveLength(0);
     expect(verifiedRecord.closureVerified).toBe(true);
 
-    // Negative variation: jev noul < 0.8
+    // Jev is advisory: a noul below 0.8 does not block deterministic verification
     const lowNoulRecord = buildClosureCandidateRecord(issue, pr, {
       jevDecision: { alreadyResolvedNoul: 0.79 },
     });
-    expect(lowNoulRecord.closureVerified).toBe(false);
-    expect(lowNoulRecord.missingEvidence.length).toBeGreaterThan(0);
+    expect(lowNoulRecord.closureVerified).toBe(true);
+    expect(lowNoulRecord.missingEvidence).toHaveLength(0);
 
     // Negative variation: unmerged canonical
     const openPR = createMockItem({
@@ -528,5 +528,58 @@ describe("Housekeeping Closure Verification", () => {
     const record = buildClosureCandidateRecord(issue, pr);
     expect(record.githubLinks.sourceUrl).toBe("https://github.com/acme/widgets/issues/42");
     expect(record.githubLinks.canonicalUrl).toBe("https://github.com/acme/widgets/pull/84");
+  });
+});
+
+describe("Closure verification is decided by deterministic evidence; Jev is advisory only", () => {
+  const issue = createMockItem({ number: 1501, type: "issue", state: "open" });
+  const mergedFix = createMockItem({ number: 1502, type: "pr", state: "merged", closesIssues: [1501] });
+
+  it("verifies an issue closed by a merged fix with no Jev decision at all", () => {
+    const record = buildClosureCandidateRecord(issue, mergedFix);
+    expect(record.relationship).toBe("ISSUE_RESOLVED_BY_MERGED_FIX");
+    expect(record.missingEvidence).toEqual([]);
+    expect(record.closureVerified).toBe(true);
+  });
+
+  it("a low Jev noul cannot block a deterministically verified closure", () => {
+    const record = buildClosureCandidateRecord(issue, mergedFix, {
+      jevDecision: { duplicateCandidateNoul: 0.05, alreadyResolvedNoul: 0.05 },
+    });
+    expect(record.closureVerified).toBe(true);
+    expect(record.jevDecision?.alreadyResolvedNoul).toBe(0.05);
+  });
+
+  it("a high Jev noul cannot verify a closure that lacks deterministic evidence", () => {
+    const openAlternative = createMockItem({ number: 1503, type: "pr", state: "open" });
+    const record = buildClosureCandidateRecord(issue, openAlternative, {
+      embeddingSimilarity: 0.95,
+      jevDecision: { duplicateCandidateNoul: 0.99, alreadyResolvedNoul: 0.99 },
+    });
+    expect(record.closureVerified).toBe(false);
+  });
+
+  it("verification is identical with and without Jev answers across evidence shapes", () => {
+    const pairs: Array<[PRItem, PRItem, number | null]> = [
+      [issue, mergedFix, null],
+      [issue, createMockItem({ number: 1504, type: "pr", state: "open", closesIssues: [1501] }), 0.9],
+      [
+        createMockItem({ number: 1505, type: "pr", headRefOid: "abc" }),
+        createMockItem({ number: 1506, type: "pr", state: "merged", headRefOid: "abc" }),
+        0.99,
+      ],
+      [createMockItem({ number: 1507 }), createMockItem({ number: 1508, state: "closed" }), 0.88],
+    ];
+    for (const [source, canonical, sim] of pairs) {
+      const without = buildClosureCandidateRecord(source, canonical, { embeddingSimilarity: sim });
+      for (const noul of [0, 0.5, 0.79, 0.8, 1]) {
+        const withJev = buildClosureCandidateRecord(source, canonical, {
+          embeddingSimilarity: sim,
+          jevDecision: { duplicateCandidateNoul: noul, alreadyResolvedNoul: noul },
+        });
+        expect(withJev.closureVerified).toBe(without.closureVerified);
+        expect(withJev.missingEvidence.filter((m) => /jev|noul/i.test(m))).toEqual([]);
+      }
+    }
   });
 });

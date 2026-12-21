@@ -39,6 +39,7 @@ export interface ClosureCandidateRecord {
   relevantCommitsOrFiles: string[]; // file paths or commit OIDs if available
   closingEdgeConfirmed: boolean; // explicit GitHub closing keyword or head-oid match
   missingEvidence: string[]; // what would be needed to elevate evidence tier
+  /** Advisory Jev answers shown to the maintainer. Never used to decide closureVerified. */
   jevDecision?: {
     duplicateCandidateNoul?: number;
     alreadyResolvedNoul?: number;
@@ -237,36 +238,32 @@ export function buildClosureCandidateRecord(
     missingEvidence.push(`Proposed canonical item must be merged or closed (current state: ${canonicalItem.state})`);
   }
 
-  // Check 4: Jev decision confidence (unless deterministic head OID match)
-  const dupNoul = options.jevDecision?.duplicateCandidateNoul ?? 0;
-  const resNoul = options.jevDecision?.alreadyResolvedNoul ?? 0;
-  if (!headOidMatch && dupNoul < 0.8 && resNoul < 0.8) {
-    missingEvidence.push("Jev decision duplicate or resolved confidence score (noul) must be >= 0.80");
-  }
+  // Jev answers are advisory and are carried on the record for the maintainer.
+  // They never gate verification: the resolution questions that would produce
+  // them are not sent by any evaluator, and an advisory model must not veto or
+  // grant a closure that deterministic evidence decides.
 
-  // Check 5: Reopened defect check
+  // Check 4: Reopened defect check
   if (isReopenedDefect(sourceItem)) {
     missingEvidence.push(
       "Source issue was reopened after canonical fix — defect may have regressed or fix was incomplete",
     );
   }
 
-  // Check 6: Caller-specified missing evidence
+  // Check 5: Caller-specified missing evidence
   if (options.missingEvidence && options.missingEvidence.length > 0) {
     missingEvidence.push(...options.missingEvidence);
   }
 
-  // CLOSURE_VERIFIED criteria (ALL must be true):
+  // CLOSURE_VERIFIED criteria (ALL must be true, all deterministic):
   // - evidenceClass is ISSUE_RESOLVED_BY_MERGED_FIX, SUPERSEDED_BY_MERGED_REPLACEMENT, or STRONGLY_SUPPORTED_DUPLICATE
   // - closingEdgeConfirmed: true (explicit closesIssues reference or identical head-oid)
   // - targetState is "merged" or "closed" (for duplicates: target is the canonical)
-  // - Jev decision (if available) has duplicate/resolved noul >= 0.8 (or headOidMatch for identity)
   // - missingEvidence array is empty
   const closureVerified =
     eligibleClasses.includes(relationship) &&
     closingEdgeConfirmed &&
     (targetIsMerged || targetIsClosed) &&
-    (dupNoul >= 0.8 || resNoul >= 0.8 || headOidMatch) &&
     missingEvidence.length === 0;
 
   return {
