@@ -48,11 +48,12 @@ Recovery distinguishes these cases:
 | Before reservation | Requeue safely; no charge |
 | Reservation committed, outcome not committed | Keep charge; mark `uncertain`; pause job and block its account |
 | Checkpoint transaction interrupted | SQLite rolls it back; reserved request remains uncertain |
-| Valid checkpoint committed | Reuse exact checkpoint after source revalidation; no repeat call |
+| Worker lease expired during a call (process suspended) | Worker records nothing further; release or `--recover` marks the attempt `uncertain`, pauses the job and blocks its account |
+| Valid checkpoint committed | Reuse exact checkpoint after source revalidation; no repeat call. A later evidence version of the same item reuses it when the batch text, head and base are identical |
 | Draft exported, completion not committed | Treat export as pending; reuse checkpoints and revalidate before finalization |
 | Completion committed, ownership not released | Clear expired ownership; retain completed state |
 
-`--recover` is offline and never retries a paid request. Uncertain attempts require explicit `--acknowledge-uncertain ID` before retry planning; the original reservation and audit event remain. A later separately bounded execution may spend again. A timed-out or cancelled request may have reached the provider. Neither recovery nor budget accounting claims exactly-once provider execution. Known HTTP/schema failures stop that worker without paid retry. Uncertain requests also block aliased account dispatch on other jobs until acknowledgement.
+`--recover` is offline and never retries a paid request. Uncertain attempts require explicit `--acknowledge-uncertain ID` before retry planning; the original reservation and audit event remain. A later separately bounded execution may spend again. A timed-out or cancelled request may have reached the provider. Neither recovery nor budget accounting claims exactly-once provider execution. Known HTTP/schema failures stop that worker without paid retry in the same run. Transient failures (provider 5xx/408/429, GitHub errors before a paid call) leave the job `partial` and claimable by a later run; three failed paid attempts per evidence version mark it `failed` (`retry_limit`). A GitHub cooldown parks the job without counting and stops claims for the run. Uncertain requests also block aliased account dispatch on other jobs until acknowledgement.
 
 ## Reconciliation and races
 
@@ -61,7 +62,8 @@ stateDiagram-v2
     [*] --> pending: observed open evidence
     pending --> active: typed fenced claim
     active --> partial: budget stop or unavailable evidence
-    active --> failed: known provider/schema/export failure
+    active --> partial: transient provider/GitHub failure or cooldown
+    active --> failed: permanent provider/schema/export failure or paid retry limit
     active --> paused: uncertain request or cancellation
     paused --> partial: explicit recovery/acknowledgement
     active --> completed_current: all durable checkpoints and final authoritative confirmation
