@@ -407,15 +407,7 @@ ctx.store.close();
 - switching providers: `prism re-embed` or `prism reset`
 - sqlite-vec pinned at 0.1.7-alpha.2 (alpha but stable in our testing)
 
-## contributing
-
-see [CONTRIBUTING.md](CONTRIBUTING.md)
-
-## license
-
-MIT
-
-### V5 review operations
+## backlog review (v5)
 
 Build locally with Node 22 or newer: `npm ci && npm run build`; invoke `node dist/cli.js` (or install the local package in an isolated project). Native backlog operations require an explicit repository and a separate V5 data directory:
 
@@ -455,3 +447,11 @@ and the existing V4 runtime documentation. This is a deliberate compatibility ch
 Node >=20 contract, to be highlighted in the upstream PR. Passing diagnostic Node 20 tests does not
 establish supported SDK operation on Node 20. Package name/version remain `prism-triage@4.0.0`;
 this branch is a review candidate, not a published release.
+
+## contributing
+
+see [CONTRIBUTING.md](CONTRIBUTING.md)
+
+## license
+
+MIT

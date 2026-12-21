@@ -2,6 +2,74 @@
 
 all notable changes to pr-prism are documented here.
 
+## [unreleased]
+
+the v4 maintainer workflows and v5 backlog review from #32 (thanks @alteixeira20), plus the fixes
+that landed on the same branch before merge.
+
+### upgrading
+
+**node 22 is now the minimum.** `engines.node` moves from `>=20` to `>=22`, which
+`@typesafe-ai/sdk` requires, and CI runs 22 and 24. this is a breaking change for anyone on 20.
+
+**some `prism review` flag combinations that used to be ignored now error.** `--dry-run`,
+`--max-jobs`, `--tier` and `--max-tokens` were accepted on paths that never read them, so
+`prism review 123 --dry-run` made a paid call. each review path now rejects the flags it doesn't
+implement, and `--max-jobs` / `--max-tokens` / `--max-items` must be positive integers.
+
+### added
+
+- `prism maintainer`: worklist, item detail, duplicate clusters, editable draft responses
+  (dry-run only) and a backlog report
+- `prism housekeeping relationships|closures|calibrate|plan|run`: relationship discovery,
+  evidence-tiered closure candidates, priority calibration and a reproducible triage plan. it never
+  closes anything
+- `prism pipeline plan|status|run`: the staged scan-to-review pipeline with call and cost
+  projection and resume
+- `prism decide evaluate|show|status`: optional jev typed decisions. off by default, advisory only
+- v4 durable review queue (`prism review --queue-db`): sqlite leases, checkpoints, a usage ledger,
+  multi-account scheduling and a hard `--max-jobs` call cap
+- v5 backlog review (`prism review --all-open`): a separate database, GET-only github reads,
+  metadata-first reconciliation, selective evidence hydration, an atomic `--max-new-calls` budget
+  and crash recovery that never re-sends an uncertain paid call on its own
+- the cli and github client are split into `src/cli/commands/*` and `src/github/*` modules. every
+  existing command and flag is preserved
+
+### fixed (before merge)
+
+- a dry-run maintainer action could reach a live transport once its checkpoints were verified, and
+  a maintainer action that lost its requested mode in a json round trip defaulted to apply. both now
+  resolve to dry-run, and a live write is refused if its audit log can't be appended
+- jev ignored `decisions.enabled`, ranked the default worklist, seeded the paid review queue, and
+  reported 500-character bodies as untruncated. it is now off unless enabled, never touches default
+  ordering or seeding without `--jev-routing`, and flags every cut
+- closure verification depended on jev answers that were never requested, and closing-reference
+  pairs reached it backwards (pr as the item to close), so a closing reference never verified
+- `--mock` decisions overwrote paid decisions for the same item
+- v4 `--max-jobs` counted successes only (30 calls for a cap of 1 with a failing provider);
+  provider errors lost their http status, so 400/402/403/422 were retried across accounts (every
+  4xx now has a rule: 404 disables the account, 408 retries, the rest reject the job);
+  `--prs-only`/`--issues-only` failed the jobs they filtered out; a stale lease could overwrite a
+  re-claimed job; `--open-only` matched nothing because seeders never wrote `isOpen`
+- v5 jobs whose worker lost its lease mid-call stayed `active` and blocked the account for good;
+  they now settle as uncertain and `--recover` repairs databases already stuck that way. a
+  transient provider or github error failed a job permanently; it is now retried in a later run,
+  up to 3 failed paid attempts per evidence version. a ci flip or new comment mid-review re-paid
+  batches already reviewed; unchanged batches are now reused
+- `prism doctor` lost its specific 401 message; graphql page size dropped to 50, halved on
+  rate-limit waits, and never recovered; rest rescans kept stale ci status and closing references;
+  pipeline and housekeeping swallowed unreadable databases and defaulted to a hardcoded repository
+
+### known limitations
+
+- v5 treats every github 403 as a cooldown and stops claiming for the run. that is right for a
+  rate limit or a token-wide permission problem, but an item whose sources alone return 403 stops
+  each run until the token can read it
+- v5 jobs marked `failed` by a transient error before this release stay failed; nothing can tell
+  them apart from real failures. reset the operations database to retry them
+- v4 queues seeded before this release have no `isOpen`, so `--open-only` matches none of their
+  jobs (the cli warns)
+
 ## [4.0.0] - 2026-07-30
 
 ### upgrading
