@@ -343,3 +343,21 @@ export function exportClosureCandidates(candidates: ClosureCandidateRecord[], re
     candidates: [...candidates],
   };
 }
+
+/**
+ * Orders a discovered relationship pair as (item to close, proposed canonical).
+ * Relationship discovery emits closing references as (PR, issue it closes), but a
+ * closure candidate closes the issue in favour of the PR, so that pair is swapped.
+ * Pairs without a closing reference keep discovery order. Returns undefined when
+ * either item is missing from the store.
+ */
+export function orientClosurePair(
+  source: PRItem | undefined,
+  target: PRItem | undefined,
+): [PRItem, PRItem] | undefined {
+  if (!source || !target) return undefined;
+  if (source.type === "pr" && target.type === "issue" && source.closesIssues?.includes(target.number)) {
+    return [target, source];
+  }
+  return [source, target];
+}

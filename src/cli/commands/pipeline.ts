@@ -15,6 +15,7 @@ import {
   buildClosureCandidateRecord,
   type ClosureCandidateRecord,
   exportClosureCandidates,
+  orientClosurePair,
 } from "../../housekeeping/closure-verification.js";
 import { calibrateItem } from "../../housekeeping/priority-calibration.js";
 import { discoverRelationshipCandidates } from "../../housekeeping/relationship-discovery.js";
@@ -366,9 +367,9 @@ export function registerPipelineCommand(program: Command): void {
 
           const candidateRecords: ClosureCandidateRecord[] = [];
           for (const rel of relResult.candidates) {
-            const sourceItem = itemMap.get(rel.sourceNumber);
-            const targetItem = itemMap.get(rel.targetNumber);
-            if (!sourceItem || !targetItem) continue;
+            const pair = orientClosurePair(itemMap.get(rel.sourceNumber), itemMap.get(rel.targetNumber));
+            if (!pair) continue;
+            const [sourceItem, targetItem] = pair;
 
             const decision = jevStore?.getDecision(
               ctx.repoFull,
