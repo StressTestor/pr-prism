@@ -37,6 +37,49 @@ the v4 maintainer workflows and v5 backlog review from #32, thanks @alteixeira20
 - the cli and github client are split into `src/cli/commands/*` and `src/github/*`. no command or
   flag changed
 
+### faster
+
+- a repeat `prism scan` only reads what can have changed: 28 s instead of 7 minutes on 8,600 open
+  items. `--full` reads everything again, and the first scan after the upgrade does too (#45)
+- duplicate clustering compares all pairs with a webassembly kernel, about 15x faster on 7,000 items
+  with byte-identical output. low thresholds no longer take minutes when many items are linked (#36)
+- `rank`, `triage` and `report` look up author merge counts in 2 graphql requests instead of 50, so
+  the first run of the day takes about 2 s instead of 28 s. a lookup that fails no longer counts as
+  0 merges for the next 24 hours (#35)
+- `--apply-labels` only sends labels github doesn't have yet. repeating `vision --apply-labels` over
+  5,000 items takes about a minute instead of 42 (#39)
+- `scan --rest`, `triage --rest`, `benchmark` and the server's backlog scan no longer re-read old
+  pages near the item cap. listing 5,000 of 6,432 issues takes 80 requests instead of 3,969 (#33)
+- commands that never embed no longer contact ollama. they start faster, work with ollama stopped,
+  and `pipeline status` no longer reports 0 items when it's down (#40)
+- `review --all-open` no longer repeats finished reviews when only the repository's stars, issue
+  count or push time changed (#43)
+- `review --operations` no longer downloads the files again before each model call when several
+  large PRs are open, up to 64 MiB of them (#41)
+- `review --operations --status` parses each PR's evidence once, and claiming a job no longer reads
+  every past attempt (#42)
+- review queue: claiming a job and finding an item's latest review no longer read the whole queue.
+  `pipeline run` and `housekeeping --seed-queue` store review jobs in one transaction, so a failure
+  part way seeds nothing (#37)
+- server: CODEOWNERS owner suggestions are much cheaper on long issue text. the suggestions are the
+  same (#34)
+
+### fixed
+
+- `prism scan` stops within seconds when the embedding provider rejects the key, the model or every
+  request, and exits 1. it no longer stores all-zero vectors, and replaces old ones. two scans with
+  different models can't mix their vectors in a new database (#44)
+- a scan waits out github rate limits. if the hourly budget is already used up when it starts, it
+  exits and says when the budget comes back. both used to end in "Token lacks required scopes" (#45)
+- `prism doctor` and `prism init` report an unreachable github or embedding provider in seconds. no
+  internet took 50 s, a rate limit 5 minutes, a server that never answers up to 26 minutes. a
+  used-up rate limit is now named as one, with the time to wait (#38)
+- reviews in `review --all-open` that failed on a github error, a refused provider key or an
+  unwritable output folder are tried again after 6 hours without paying for finished batches twice,
+  and a PR too big for one rate-limit window is reviewed after the others (#43)
+- a second `review --operations` worker no longer fails to start with "database is locked" while
+  another one writes (#46)
+
 ### provider terms
 
 review accounts are limited to one per provider endpoint in both v4 and v5. running several keys
@@ -46,9 +89,9 @@ chat plans are for personal interactive use. automated review runs belong on a p
 
 ### known limitations
 
-- v5 treats every github 403 as a cooldown and stops claiming for the run. that's right for a rate
-  limit or a token that can't read the repo, but a 403 on one item's sources stops every run until
-  the token can read them
+- v5 treats a github 403 as a cooldown and stops claiming for the run, except when github refuses a
+  single file. that's right for a rate limit or a token that can't read the repo, but a 403 on one
+  item's comments or reviews stops every run until the token can read them
 
 ## [4.0.0] - 2026-07-30
 
