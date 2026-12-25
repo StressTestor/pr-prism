@@ -729,6 +729,25 @@ describe("A rate limit", () => {
     await review(1);
     expect(model.mock.calls.map(([, evidence]) => evidence.number)).toEqual([1, 1, 11, 11, 12, 12]);
   });
+  it("puts a review that never has a window to itself behind the others the second time", async () => {
+    const { world, client } = github();
+    const { store, reconcile, review, states, atHour } = operations(client);
+    world.others = [11, 12];
+    world.fault = (route) => (/\b11\b/.test(route) ? limited() : undefined);
+    // PR 1 is back in the queue before every run and goes first, as after a new comment.
+    const requeueFirst = () => store.set(store.jobs(repo, "pr").find((j) => j.number === 1)!.id, "pending");
+    await reconcile(0);
+    await review(0);
+    expect(states()).toEqual(["#1 completed_current", "#11 partial/github_cooldown", "#12 pending"]);
+    atHour(1);
+    requeueFirst();
+    await review(1);
+    expect(states()).toEqual(["#1 completed_current", "#11 partial/github_window_exceeded", "#12 pending"]);
+    atHour(2);
+    requeueFirst();
+    await review(2);
+    expect(states()).toEqual(["#1 completed_current", "#11 failed/github_window_exceeded", "#12 completed_current"]);
+  });
   it("gives an oversized review a rest of six hours after any further try without a finished call", async () => {
     const { world, client } = github();
     const { reconcile, review, states, atHour } = operations(client);

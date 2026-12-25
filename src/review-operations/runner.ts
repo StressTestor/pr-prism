@@ -384,9 +384,12 @@ export async function runOperations(opts: {
           // An item that used up a window of its own waits for the others from now on. After any further try without a
           // finished batch it rests like a failed one, or it would use up the rest of every window.
           const tooLarge = job.reason === "github_window_exceeded";
+          // Where a lower number changes before every run, no other item ever has a window to itself. The second limit
+          // in a row counts too, or this item would stay in front of all higher numbers.
+          const secondLimit = job.reason === "github_cooldown" && !coolingDown;
           next = [
             tooLarge && !finished && !coolingDown ? "failed" : "partial",
-            tooLarge || ownWindow ? "github_window_exceeded" : "github_cooldown",
+            tooLarge || ownWindow || secondLimit ? "github_window_exceeded" : "github_cooldown",
           ];
         } else if (transientFailure(error, Boolean(attempt)))
           next =
