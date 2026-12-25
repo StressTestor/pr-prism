@@ -34,7 +34,7 @@ export function registerDupesCommand(program: Command): void {
       validateJsonOutputMutex(opts);
       const repos = resolveRepos(opts.repo);
       const isMultiRepo = repos.length > 1;
-      const ctx = await createPipelineContext(repos[0]);
+      const ctx = await createPipelineContext(repos[0], { deferEmbedder: true });
       try {
         if (opts.cluster) {
           // Show specific cluster detail

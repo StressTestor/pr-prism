@@ -84,7 +84,7 @@ export function registerPipelineCommand(program: Command): void {
 
       if (existsSync(dbPath)) {
         try {
-          const ctx = await createPipelineContext(opts.repo, { dbPath });
+          const ctx = await createPipelineContext(opts.repo, { dbPath, deferEmbedder: true });
           const items = ctx.store.getAllItems(ctx.repoFull);
           itemsCount = items.length;
           prCount = items.filter((i) => i.type === "pr").length;
@@ -233,7 +233,7 @@ export function registerPipelineCommand(program: Command): void {
 
       if (existsSync(dbPath)) {
         try {
-          const ctx = await createPipelineContext(opts.repo, { dbPath });
+          const ctx = await createPipelineContext(opts.repo, { dbPath, deferEmbedder: true });
           items = ctx.store.getAllItems(ctx.repoFull).length;
           ctx.store.close();
         } catch (e) {
@@ -337,7 +337,7 @@ export function registerPipelineCommand(program: Command): void {
         return;
       }
 
-      const ctx = await createPipelineContext(opts.repo, { dbPath });
+      const ctx = await createPipelineContext(opts.repo, { dbPath, deferEmbedder: true });
       let jevStore: JevDecisionStore | undefined;
 
       try {

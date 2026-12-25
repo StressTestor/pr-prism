@@ -95,6 +95,8 @@ export interface EmbeddingProvider {
   embed(text: string): Promise<number[]>;
   embedBatch(texts: string[]): Promise<number[][]>;
   dimensions: number;
+  /** Vector size before any local truncation. Only set by a provider that has to be asked for it. */
+  nativeDimensions?: number;
 }
 
 export interface LLMProvider {

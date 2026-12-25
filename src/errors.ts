@@ -16,6 +16,20 @@ export class ProviderError extends Error {
   }
 }
 
+const REBUILD_VECTORS = "run `prism re-embed` to re-embed with current provider, or `prism reset` to start fresh.";
+
+/** The stored vectors and the configured provider differ in size. */
+export function dimensionMismatchError(stored: number, provided: number): Error {
+  return new Error(
+    `dimension mismatch: database has ${stored}-dim embeddings but provider uses ${provided}. ${REBUILD_VECTORS}`,
+  );
+}
+
+/** The stored vectors came from another model than the configured one. */
+export function embeddingModelChangedError(stored: string, configured: string): Error {
+  return new Error(`embedding model changed from ${stored} to ${configured}. ${REBUILD_VECTORS}`);
+}
+
 interface ProviderErrorOptions {
   apiKeyEnvVar?: string;
   secrets?: Array<string | undefined>;

@@ -61,7 +61,7 @@ export function registerHousekeepingCommand(program: Command): void {
         return;
       }
 
-      const ctx = await createPipelineContext(opts.repo, { dbPath });
+      const ctx = await createPipelineContext(opts.repo, { dbPath, deferEmbedder: true });
       try {
         const items = ctx.store.getAllItems(ctx.repoFull) as unknown as PRItem[];
         if (items.length === 0) {
@@ -136,7 +136,7 @@ export function registerHousekeepingCommand(program: Command): void {
         return;
       }
 
-      const ctx = await createPipelineContext(opts.repo, { dbPath });
+      const ctx = await createPipelineContext(opts.repo, { dbPath, deferEmbedder: true });
       const decisionsDbPath = getDecisionsDatabasePath(opts.decisionsDb);
       let jevStore: JevDecisionStore | undefined;
 
@@ -235,7 +235,7 @@ export function registerHousekeepingCommand(program: Command): void {
         return;
       }
 
-      const ctx = await createPipelineContext(opts.repo, { dbPath });
+      const ctx = await createPipelineContext(opts.repo, { dbPath, deferEmbedder: true });
       const decisionsDbPath = getDecisionsDatabasePath(opts.decisionsDb);
       let jevStore: JevDecisionStore | undefined;
 
@@ -314,7 +314,7 @@ export function registerHousekeepingCommand(program: Command): void {
         return;
       }
 
-      const ctx = await createPipelineContext(opts.repo, { dbPath });
+      const ctx = await createPipelineContext(opts.repo, { dbPath, deferEmbedder: true });
       const decisionsDbPath = getDecisionsDatabasePath(opts.decisionsDb);
       const queueDbPath = getQueueDatabasePath(opts.queueDb);
       let jevStore: JevDecisionStore | undefined;
@@ -569,7 +569,7 @@ export function registerHousekeepingCommand(program: Command): void {
       console.log(chalk.blue(`4. Triage Plan -> ${planFile}`));
 
       const dbPath = getDatabasePath(opts.db);
-      const ctx = await createPipelineContext(opts.repo, { dbPath });
+      const ctx = await createPipelineContext(opts.repo, { dbPath, deferEmbedder: true });
       const decisionsDbPath = getDecisionsDatabasePath(opts.decisionsDb);
       const queueDbPath = getQueueDatabasePath(opts.queueDb);
 

@@ -73,7 +73,7 @@ export function registerMaintainerCommand(program: Command): void {
         return;
       }
 
-      const ctx = await createPipelineContext(opts.repo, { dbPath });
+      const ctx = await createPipelineContext(opts.repo, { dbPath, deferEmbedder: true });
       const decisionsDbPath = getDecisionsDatabasePath(opts.decisionsDb);
       const queueDbPath = getQueueDatabasePath(opts.queueDb);
       let jevStore: JevDecisionStore | undefined;
@@ -198,7 +198,7 @@ export function registerMaintainerCommand(program: Command): void {
         return;
       }
 
-      const ctx = await createPipelineContext(opts.repo, { dbPath });
+      const ctx = await createPipelineContext(opts.repo, { dbPath, deferEmbedder: true });
       const decisionsDbPath = getDecisionsDatabasePath(opts.decisionsDb);
       const queueDbPath = getQueueDatabasePath(opts.queueDb);
       let jevStore: JevDecisionStore | undefined;
@@ -421,7 +421,7 @@ export function registerMaintainerCommand(program: Command): void {
         return;
       }
 
-      const ctx = await createPipelineContext(opts.repo, { dbPath });
+      const ctx = await createPipelineContext(opts.repo, { dbPath, deferEmbedder: true });
       try {
         const allItems = ctx.store.getAllItems(ctx.repoFull) as unknown as PRItem[];
         if (allItems.length === 0) {
@@ -530,7 +530,7 @@ export function registerMaintainerCommand(program: Command): void {
         return;
       }
 
-      const ctx = await createPipelineContext(opts.repo, { dbPath });
+      const ctx = await createPipelineContext(opts.repo, { dbPath, deferEmbedder: true });
       try {
         const allItems = ctx.store.getAllItems(ctx.repoFull) as unknown as PRItem[];
         if (allItems.length === 0) {
@@ -655,7 +655,7 @@ export function registerMaintainerCommand(program: Command): void {
         return;
       }
 
-      const ctx = await createPipelineContext(opts.repo, { dbPath });
+      const ctx = await createPipelineContext(opts.repo, { dbPath, deferEmbedder: true });
       const decisionsDbPath = getDecisionsDatabasePath(opts.decisionsDb);
       const queueDbPath = getQueueDatabasePath(opts.queueDb);
       let jevStore: JevDecisionStore | undefined;
