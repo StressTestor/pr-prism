@@ -186,6 +186,53 @@ describe("createCosineRows", () => {
     expect(expectSameBits(cosineRows, hostileVectors(50, 768, 6))).toBe("wasm");
   });
 
+  describe("on a CPU that rounds a sum differently", () => {
+    /** The real kernel, except that the last bit of one of the 24 results is wrong from the given tile on. */
+    function wrongKernel(place: number, fromTile: number) {
+      const { Instance } = WebAssembly;
+      let tile = 0;
+      vi.spyOn(WebAssembly, "Instance").mockImplementation(((module: WebAssembly.Module) => {
+        const { memory, dots } = new Instance(module).exports as {
+          memory: WebAssembly.Memory;
+          dots(...args: number[]): void;
+        };
+        return {
+          exports: {
+            memory,
+            dots(rows: number, columns: number, dims: number, out: number, stride: number) {
+              dots(rows, columns, dims, out, stride);
+              if (tile++ < fromTile) return;
+              const at = out + (place % 6) * stride + 8 * Math.floor(place / 6);
+              const bytes = new Uint8Array(memory.buffer);
+              bytes[at] ^= 1;
+            },
+          },
+        };
+      }) as never);
+    }
+    const ordinary = (count: number) => {
+      const rnd = mulberry(count);
+      return Array.from({ length: count }, () => Float32Array.from({ length: 12 }, () => rnd() - 0.5));
+    };
+
+    it.each(Array.from({ length: 24 }, (_, place) => place))("notices it at once in place %i", (place) => {
+      wrongKernel(place, 0);
+      expect(expectSameBits(createCosineRows(), ordinary(60))).toBe("scalar");
+    });
+
+    it("notices it later, and does the remaining rows itself", () => {
+      // 1,200 vectors have 50 blocks. The first two are right, and the checked pair comes round every 24 blocks.
+      wrongKernel(0, 2 * 4 * 300);
+      const vectors = ordinary(1200);
+      let row = 0;
+      const engine = createCosineRows()(vectors, (i) => {
+        expect(i).toBe(row++);
+      });
+      expect(row).toBe(1200);
+      expect(engine).toBe("scalar");
+    });
+  });
+
   it("does not hide other errors", () => {
     vi.spyOn(WebAssembly, "Instance").mockImplementation(() => {
       throw new TypeError("a bug");

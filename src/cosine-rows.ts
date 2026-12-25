@@ -74,8 +74,21 @@ function interleave(
   }
 }
 
-/** Every dot product from the kernel, or false, with nothing visited, if its memory can't hold the set. */
-function kernelDots(kernel: Kernel, vectors: readonly Float32Array[], visit: CosineRowVisitor, rows: number): boolean {
+function dot(a: ArrayLike<number>, b: ArrayLike<number>): number {
+  let sum = 0;
+  for (let k = 0; k < a.length; k++) sum += a[k] * b[k];
+  return sum;
+}
+
+/**
+ * Dot products from the kernel, row by row. Returns the first row it did not visit, `rows` when it did all of them: 0 if
+ * its memory can't hold the set, or the start of the first block with a result that differs from the JavaScript loop.
+ *
+ * The kernel uses relaxed SIMD, where the CPU has a say in how a sum rounds. These sums must come out the same either
+ * way (see cosine-kernel.wat), and one pair per block is computed again to see that they do. The pair moves through the
+ * 24 places of a tile, and the first tile is checked in all of them.
+ */
+function kernelDots(kernel: Kernel, vectors: readonly Float32Array[], visit: CosineRowVisitor, rows: number): number {
   const n = vectors.length;
   const dims = vectors[0].length;
   const cols = Math.ceil(n / TILE_COLS) * TILE_COLS;
@@ -83,7 +96,7 @@ function kernelDots(kernel: Kernel, vectors: readonly Float32Array[], visit: Cos
   // Memory holds a block of rows (float64), the block's dot products (float64) and all vectors as columns (float32).
   const dotsAt = BLOCK * dims;
   const columnsAt = 2 * (dotsAt + BLOCK * cols);
-  if (!reserve(kernel.memory, 4 * (columnsAt + cols * dims))) return false;
+  if (!reserve(kernel.memory, 4 * (columnsAt + cols * dims))) return 0;
   const f64 = new Float64Array(kernel.memory.buffer);
   const f32 = new Float32Array(kernel.memory.buffer);
   for (let j = 0; j < n; j += TILE_COLS) interleave(vectors, j, TILE_COLS, f32, columnsAt + j * dims);
@@ -97,16 +110,31 @@ function kernelDots(kernel: Kernel, vectors: readonly Float32Array[], visit: Cos
         kernel.dots(8 * (i - first) * dims, 4 * (columnsAt + j * dims), dims, 8 * out, 8 * cols);
       }
     }
+    const agrees = (row: number, column: number) => {
+      const i = Math.min(first + row, end - 1);
+      const j = Math.min(i + 1 + column, n - 1);
+      return Object.is(f64[dotsAt + (i - first) * cols + j], dot(vectors[i], vectors[j]));
+    };
+    const places = first === 0 ? TILE_ROWS * TILE_COLS : 1;
+    for (let at = 0; at < places; at++) {
+      const place = first / BLOCK + at;
+      if (!agrees(place % TILE_ROWS, Math.floor(place / TILE_ROWS) % TILE_COLS)) return first;
+    }
     for (let i = first; i < end; i++) visit(i, f64, dotsAt + (i - first) * cols);
   }
-  return true;
+  return rows;
 }
 
 /** Every dot product in plain JavaScript, four columns at a time, straight from the vectors. */
-function scalarDots(vectors: readonly ArrayLike<number>[], visit: CosineRowVisitor, rows: number): void {
+function scalarDots(
+  vectors: readonly ArrayLike<number>[],
+  visit: CosineRowVisitor,
+  rows: number,
+  firstRow: number,
+): void {
   const n = vectors.length;
   const dots = new Float64Array(n + 3);
-  for (let i = 0; i < rows; i++) {
+  for (let i = firstRow; i < rows; i++) {
     const row = vectors[i];
     for (let j = i + 1; j < n; j += 4) {
       // Past the end the last column repeats. Those results are not read.
@@ -165,13 +193,17 @@ export function createCosineRows({ wasm = true }: { wasm?: boolean } = {}): Cosi
       visit(i, dots, base);
     };
 
+    let firstRow = 0;
     // The kernel's columns are float32, so it only takes vectors that already are. Below one block the scalar loop is
     // done before the kernel is set up.
     if (n >= BLOCK && dims > 0 && vectors.every((vector) => vector instanceof Float32Array)) {
       if (kernel === undefined) kernel = loadKernel();
-      if (kernel && kernelDots(kernel, vectors, visitDots, rows)) return "wasm";
+      if (kernel) {
+        firstRow = kernelDots(kernel, vectors, visitDots, rows);
+        if (firstRow === rows) return "wasm";
+      }
     }
-    scalarDots(vectors, visitDots, rows);
+    scalarDots(vectors, visitDots, rows, firstRow);
     return "scalar";
   };
 }
