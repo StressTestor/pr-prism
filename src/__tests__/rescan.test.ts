@@ -104,12 +104,17 @@ describe("repeat scan", () => {
       const counts = await scan();
 
       expect(counts).toEqual({ newItems: 0, skipped: 400, total: 400 });
-      expect([count("prs"), count("issues"), count("nodes")]).toEqual([1, 1, 3]);
-      const [refresh] = github.requests.filter((r) => r.kind === "nodes");
+      expect([count("prs"), count("issues"), count("nodes")]).toEqual([1, 1, 4]);
+      const [refresh] = github.requests.filter((r) => String(r.variables.ids).startsWith("PullRequest"));
       expect(refresh.fields).not.toContain("body");
       expect(refresh.fields).not.toContain("files");
       // only the newest PR is inside the ten minute overlap, so only that one comes from the listing alone
-      expect(new Set(askedIds())).toEqual(new Set(prs.slice(0, 249).map((p) => p.node.id)));
+      const [askedPRs, askedIssues] = ["PullRequest", "Issue"].map((kind) =>
+        askedIds().filter((id) => id.startsWith(kind)),
+      );
+      expect(new Set(askedPRs)).toEqual(new Set(prs.slice(0, 249).map((p) => p.node.id)));
+      // the spot check
+      expect(new Set(askedIssues).size).toBe(100);
     });
 
     it("picks up CI, reviews, labels, closing refs and author of a PR that did not move", async () => {
@@ -367,6 +372,62 @@ describe("repeat scan", () => {
     });
   });
 
+  describe("the spot check of issues", () => {
+    /** Changes an issue in the past, so that the listing had every chance to return it, and leaves it out of there. */
+    const changeUnlisted = (issue: FakeItem) => {
+      const { now } = github;
+      github.now -= DAY / 2;
+      github.updateInPlace(issue, { title: `edited ${issue.node.number}` });
+      github.now = now;
+    };
+
+    it("stores a changed issue that the list left out, and trusts the list further", async () => {
+      const { issues } = fill(1, 80);
+      await scan();
+      github.now += DAY;
+      github.add("Issue");
+      changeUnlisted(issues[7]);
+
+      expect(await scan()).toEqual({ newItems: 2, skipped: 80, total: 82 });
+
+      expect(row(issues[7]).title).toBe(`edited ${issues[7].node.number}`);
+      await scan();
+      expect(stderr).not.toContain("Full pass");
+    });
+
+    it("has everything read again when several are missing from the list", async () => {
+      const { issues } = fill(1, 80);
+      await scan();
+      github.now += DAY;
+      github.add("Issue");
+      for (const issue of issues.slice(10, 14)) changeUnlisted(issue);
+
+      await scan();
+      expect(stderr).toContain("4 of 79 issues checked at random had changed without being in GitHub's list");
+      await scan();
+      expect(stderr).toContain("Full pass");
+      await scan();
+      expect(stderr).not.toContain("Full pass");
+    });
+
+    it("is not alarmed by issues that closed, were deleted, or change while it runs", async () => {
+      const { issues } = fill(1, 80);
+      await scan();
+      github.now += DAY;
+      const last = github.add("Issue");
+      for (const issue of issues.slice(0, 10)) github.close(issue);
+      for (const issue of issues.slice(10, 20)) github.items.delete(issue.node.id);
+      github.update(last);
+      github.now += 1000;
+      for (const issue of issues.slice(20, 30)) github.updateInPlace(issue, { title: "just now" });
+
+      expect(await scan()).toMatchObject({ newItems: 1 });
+      expect(stderr).not.toContain("checked at random");
+      await scan();
+      expect(stderr).not.toContain("Full pass");
+    });
+  });
+
   describe("rows without a vector", () => {
     it("reads PRs and issues that lost their vector in full and embeds them", async () => {
       const { prs, issues } = fill(20, 20);
@@ -427,8 +488,9 @@ describe("repeat scan", () => {
       const open = github.list("Issue");
       expect(open).toHaveLength(20);
       expect(open.filter((issue) => !store.getEmbedding(row(issue).id))).toEqual([]);
-      await scan({}, 20);
-      expect(askedIds().filter((id) => id.startsWith("Issue"))).toEqual([]);
+      expect(await scan({}, 20)).toMatchObject({ newItems: 0 });
+      // the spot check, of issues that have a vector
+      expect(new Set(askedIds())).toEqual(new Set(issues.slice(0, 10).map((issue) => issue.node.id)));
     });
 
     it("asks once for an issue that turns out to be closed", async () => {

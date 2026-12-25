@@ -36,6 +36,11 @@ export type ScanPlan =
   | { fullPassBecause: string; record?: undefined }
   | { record: ScanRecord; changes: ChangesOptions };
 
+/** One request. When one issue in ten changed without being listed, over 99% of scans notice. */
+const ISSUES_TO_CHECK = 100;
+/** GitHub now and then keeps a changed item at its old place in the list. The check stores those few itself. */
+const TOLERATED_MISSED_ISSUES = 0.02;
+
 const metaKey = (repo: string) => `scan_record:${repo}`;
 
 /** What the last scan left: a record, or only the difference to accept when the next scan has to be a full pass. */
@@ -76,12 +81,25 @@ export function planScan(store: VectorStore, repo: string, maxItems: number, ful
     return { fullPassBecause: `${unusable} open PRs are stored without a node id or head commit` };
   }
 
+  const toRead = new Set(issuesToRead);
+  const since = withOverlap(record.newestIssue);
+  const settledIssues = rows.filter(
+    (row) =>
+      row.type === "issue" &&
+      row.metadata.state === "open" &&
+      row.metadata.nodeId &&
+      !toRead.has(row) &&
+      !delisted.has(row.number) &&
+      since !== undefined &&
+      Date.parse(row.updatedAt) < Date.parse(since),
+  );
+
   return {
     record,
     changes: {
       maxItems,
       prsSince: withOverlap(record.newestPR),
-      issuesSince: withOverlap(record.newestIssue),
+      issuesSince: since,
       openPRs: (openRows as StoreItem[]).map((row) => ({
         number: row.number,
         nodeId: row.metadata.nodeId as string,
@@ -94,8 +112,24 @@ export function planScan(store: VectorStore, repo: string, maxItems: number, ful
         .slice(0, maxItems)
         .map((row) => ({ number: row.number, nodeId: row.metadata.nodeId as string, updatedAt: row.updatedAt })),
       delistedIssues: record.delistedIssues,
+      issuesToCheck: sample(settledIssues, ISSUES_TO_CHECK).map((row) => ({
+        number: row.number,
+        nodeId: row.metadata.nodeId as string,
+        updatedAt: row.updatedAt,
+      })),
     },
   };
+}
+
+/** Up to `count` of these at random, each one with the same chance. */
+function sample<T>(from: T[], count: number): T[] {
+  const left = [...from];
+  const taken = Math.min(count, left.length);
+  for (let i = 0; i < taken; i++) {
+    const at = i + Math.floor(Math.random() * (left.length - i));
+    [left[i], left[at]] = [left[at], left[i]];
+  }
+  return left.slice(0, taken);
 }
 
 /** What a full pass saw, given all it read. */
@@ -112,6 +146,7 @@ export function seenInFull(
     openPRs: prs.map((pr) => pr.number),
     delistedIssues: [],
     missingPRs: Math.min(lists.PRs.totalCount, maxItems) - prs.length,
+    checkedIssues: { count: 0, missed: 0 },
   };
 }
 
@@ -131,6 +166,11 @@ export function saveScanRecord(
   if (endedEarly.length > 0) {
     dropScanRecord(store, repo);
     return `GitHub's list of open ${endedEarly.map(([name]) => name).join(" and ")} ended early, so the next scan reads everything again`;
+  }
+  const { count, missed } = seen.checkedIssues;
+  if (missed > count * TOLERATED_MISSED_ISSUES) {
+    dropScanRecord(store, repo);
+    return `${missed} of ${count} issues checked at random had changed without being in GitHub's list, so the next scan reads everything again`;
   }
   const { unlistedPRs } = readRecord(store, repo);
   // A PR that opens or moves up during the minutes of a full pass is not in it, but the next scan finds it and does the

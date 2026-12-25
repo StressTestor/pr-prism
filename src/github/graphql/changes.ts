@@ -37,6 +37,8 @@ export interface ChangesOptions {
   issuesToRead: StoredItem[];
   /** The same kind, but closed: not worth asking for until the listing returns them. */
   delistedIssues: number[];
+  /** A few of the issues the listing is trusted to return if they changed, to see that it does. */
+  issuesToCheck: StoredItem[];
   onProgress?: (refreshed: number, total: number) => void;
 }
 
@@ -62,6 +64,8 @@ export interface ScanSeen {
   delistedIssues: number[];
   /** Open PRs that GitHub counts but did not return, as far as nothing explains them. */
   missingPRs: number;
+  /** Of the issues checked, those that changed without being listed. */
+  checkedIssues: { count: number; missed: number };
 }
 
 /**
@@ -85,6 +89,7 @@ export async function fetchChangesGraphQL(unlimited: GitHubContext, opts: Change
       openPRs: [...openPRs, ...prs.notFound],
       delistedIssues: issues.delisted,
       missingPRs: prs.missing,
+      checkedIssues: issues.checked,
     },
   };
 }
@@ -169,11 +174,11 @@ async function readPRs(context: GitHubContext, { maxItems, prsSince, openPRs, on
 
 async function readIssues(
   context: GitHubContext,
-  { maxItems, issuesSince, issuesToRead, delistedIssues }: ChangesOptions,
+  { maxItems, issuesSince, issuesToRead, delistedIssues, issuesToCheck }: ChangesOptions,
 ) {
   let end: ListingEnd = { totalCount: 0, complete: true };
   const notOpen: NotOpen = { closed: [], notFound: [] };
-  const [listed, withoutVector] = await Promise.all([
+  const [listed, withoutVector, checked] = await Promise.all([
     fetchIssuesGraphQL(context, {
       since: issuesSince,
       maxItems,
@@ -182,10 +187,17 @@ async function readIssues(
       },
     }),
     readOpen(context, ISSUES_BY_ID_QUERY, issuesToRead, notOpen),
+    readOpen(context, ISSUES_BY_ID_QUERY, issuesToCheck, { closed: [], notFound: [] }),
   ]);
 
   const isListed = new Set(listed.map((issue) => issue.number));
-  const others = withoutVector
+  // One that changed after the listing was read is the next scan's to find
+  const listedUpTo = listed[0]?.updatedAt ?? issuesSince ?? "";
+  const missed = checked.filter(
+    ([before, node]) =>
+      !isListed.has(before.number) && node.updatedAt !== before.updatedAt && node.updatedAt < listedUpTo,
+  );
+  const others = [...withoutVector, ...missed]
     .filter(([before]) => !isListed.has(before.number))
     .map(([before, node]): [StoredItem, PRItem] => [
       before,
@@ -196,6 +208,7 @@ async function readIssues(
     delisted: [...delistedIssues, ...notOpen.closed.map(([issue]) => issue.number)].filter((n) => !isListed.has(n)),
     end,
     newest: listed[0]?.updatedAt,
+    checked: { count: checked.length, missed: missed.length },
   };
 }
 
