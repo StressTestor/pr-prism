@@ -9,10 +9,11 @@ export async function fetchPRs(context: GitHubContext, opts: FetchOptions = {}):
   const repoFull = `${context.owner}/${context.repo}`;
   const seenNumbers = new Set<number>();
 
-  while (items.length < maxItems) {
-    const remaining = maxItems - items.length;
-    const perPage = Math.min(batchSize ?? 100, remaining, 100);
+  // Fixed for the whole listing: GitHub counts `page` in units of `per_page`, so a smaller size on a later page
+  // points back at rows already read.
+  const perPage = Math.min(batchSize ?? 100, maxItems, 100);
 
+  while (items.length < maxItems) {
     const response = await context.withBackoff(() =>
       context.octokit.pulls.list({
         owner: context.owner,
