@@ -56,6 +56,27 @@ describe.each(providers)("embedding requests to $provider", (config) => {
     expect(await errorFor(() => new Response("", { status: 503 }))).toMatchObject({ statusCode: 503 });
   });
 
+  it.each([
+    ["OpenAI, no credit", { message: "You exceeded your current quota.", type: "insufficient_quota", code: null }],
+    ["OpenAI, budget spent", { message: "Limit reached.", type: "x", code: "project_spend_limit_exceeded" }],
+    ["Kimi, account suspended", { message: "Check your balance.", type: "exceeded_current_quota_error" }],
+  ])("report a 429 that no wait can cure as used-up credit: %s", async (_label, error) => {
+    const headers = { "retry-after": "5" };
+    expect(await errorFor(() => Response.json({ error }, { status: 429, headers }))).toMatchObject({
+      statusCode: 402,
+      reason: "Credit or quota used up (429)",
+    });
+  });
+
+  it.each([
+    ["OpenAI", { message: "Rate limit reached: Limit 40000, Used 39000", type: "tokens", code: "rate_limit_exceeded" }],
+    // Google words its per-minute limits like this, too.
+    ["Gemini", { message: "You exceeded your current quota, please check your plan", status: "RESOURCE_EXHAUSTED" }],
+    ["Kimi", { message: "Too many requests", type: "rate_limit_reached_error" }],
+  ])("keep an ordinary rate limit a 429: %s", async (_label, error) => {
+    expect((await errorFor(() => Response.json({ error }, { status: 429 }))).statusCode).toBe(429);
+  });
+
   it("mark an answer without usable vectors as answered, not as failed", async () => {
     expect((await errorFor(() => Response.json({ message: "hi" }))).statusCode).toBe(200);
   });

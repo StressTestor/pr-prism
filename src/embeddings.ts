@@ -73,8 +73,24 @@ function invalidEmbeddingResponse(reason: string): ProviderError {
   );
 }
 
+/**
+ * OpenAI and Kimi answer 429, like a rate limit, when the account has no credit left or reached its budget. Waiting does
+ * not help then, so it is reported as 402. Codes only: Google words its per-minute limits as a used-up quota, too.
+ */
+const OUT_OF_CREDIT =
+  /"(?:insufficient_quota|credit_balance_exhausted|exceeded_current_quota_error|\w+_(?:spend|usage)_limit_exceeded)"/;
+
 async function responseError(provider: string, resp: Response, opts?: ProviderErrorOptions): Promise<ProviderError> {
-  const error = classifyHttpError(provider, resp.status, await resp.text(), opts);
+  const body = await resp.text();
+  if (resp.status === 429 && OUT_OF_CREDIT.test(body)) {
+    return new ProviderError(
+      provider,
+      "Credit or quota used up (429)",
+      "Check the plan and billing of the account",
+      402,
+    );
+  }
+  const error = classifyHttpError(provider, resp.status, body, opts);
   error.retryAfterMs = parseRetryAfter(resp.headers?.get("retry-after"));
   return error;
 }
