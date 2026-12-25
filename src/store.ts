@@ -179,7 +179,8 @@ export class VectorStore {
     // Validate embedding model if one was specified
     if (this.embeddingModel) {
       const storedModel = this.getMeta("embedding_model");
-      if (storedModel && storedModel !== this.embeddingModel) {
+      // Without a single item, all there is may be the mistyped model of a scan that stopped because of it.
+      if (storedModel && storedModel !== this.embeddingModel && this.hasItems()) {
         this.db.close();
         throw embeddingModelChangedError(storedModel, this.embeddingModel);
       }
@@ -270,6 +271,29 @@ export class VectorStore {
     this.db.exec("DROP TABLE IF EXISTS vec_items");
   }
 
+  /**
+   * Gives an empty table the configured vector size. It can have another one from a scan that stopped because that very
+   * setting was wrong. Only for a scan that has just recorded its settings: any other command could take the table away
+   * from a scan that still waits for its first answer.
+   */
+  resizeEmptyVecItems(): void {
+    this.exclusively(() => {
+      const table = this.db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='vec_items'").pluck();
+      if (this.hasEmbeddings() || String(table.get()).includes(`float[${this.dimensions}]`)) return;
+      this.dropVecItems();
+      this.initVecItems();
+    });
+  }
+
+  private hasItems(): boolean {
+    return this.db.prepare("SELECT 1 FROM items LIMIT 1").get() !== undefined;
+  }
+
+  /** Runs this as one transaction under the write lock: no other process can change anything in between. */
+  exclusively<T>(work: () => T): T {
+    return this.db.transaction(work).immediate();
+  }
+
   initVecItems(): void {
     this.db.exec(`
       CREATE VIRTUAL TABLE IF NOT EXISTS vec_items USING vec0(
@@ -287,7 +311,8 @@ export class VectorStore {
       .run(id, Buffer.from(unit.buffer, unit.byteOffset, unit.byteLength));
   }
 
-  upsert(item: StoreItem): void {
+  /** `embedding: null` says the item has none: a vector stored for an earlier text goes, and a scan embeds it again. */
+  upsert(item: Omit<StoreItem, "embedding"> & { embedding: Float32Array | null }): void {
     const id = `${item.repo}:${item.type}:${item.number}`;
 
     this.db
@@ -313,6 +338,7 @@ export class VectorStore {
       );
 
     this.db.prepare("DELETE FROM vec_items WHERE id = ?").run(id);
+    if (item.embedding === null) return;
     const unit = toUnitVector(item.embedding);
     this.db
       .prepare("INSERT INTO vec_items (id, embedding) VALUES (?, ?)")

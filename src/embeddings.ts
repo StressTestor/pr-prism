@@ -1,4 +1,12 @@
-import { classifyFetchError, classifyHttpError, dimensionMismatchError, ProviderError } from "./errors.js";
+import {
+  classifyFetchError,
+  classifyHttpError,
+  dimensionMismatchError,
+  ProviderError,
+  type ProviderErrorOptions,
+  parseRetryAfter,
+  providerExcerpt,
+} from "./errors.js";
 import { endpointFingerprint, normalizeHttpBaseUrl } from "./provider-url.js";
 import type { EmbeddingProvider } from "./types.js";
 
@@ -64,12 +72,53 @@ function validateConfiguredDimensions(config: ProviderConfig): void {
   }
 }
 
+/** The request itself succeeded, and the status says so: that sets this apart from a provider that did not answer. */
 function invalidEmbeddingResponse(reason: string): ProviderError {
   return new ProviderError(
     "OpenAI Embeddings",
     `Invalid embedding response: ${reason}`,
     "Check that the API base URL, model, and EMBEDDING_DIMENSIONS are correct",
+    200,
   );
+}
+
+/**
+ * OpenAI and Kimi answer 429, like a rate limit, when the account has no credit left or reached its budget. Waiting does
+ * not help then, so it is reported as 402. Only on their own hosts: Alibaba documents insufficient_quota for a limit per
+ * minute. And only by code: Google words its limits per minute as a used-up quota, too.
+ */
+const OUT_OF_CREDIT_HOSTS = /^(?:(?:\w+\.)?api\.openai\.com|api\.moonshot\.(?:cn|ai))$/;
+const OUT_OF_CREDIT =
+  /"(?:insufficient_quota|credit_balance_exhausted|exceeded_current_quota_error|\w+_(?:spend|usage)_limit_exceeded)"/;
+
+async function responseError(
+  provider: string,
+  resp: Response,
+  opts?: ProviderErrorOptions,
+  host = "",
+): Promise<ProviderError> {
+  const body = await resp.text();
+  if (resp.status === 429 && OUT_OF_CREDIT_HOSTS.test(host) && OUT_OF_CREDIT.test(body)) {
+    return new ProviderError(
+      provider,
+      "Credit or quota used up (429)",
+      "Check the plan and billing of the account",
+      402,
+    );
+  }
+  const error = classifyHttpError(provider, resp.status, body, opts);
+  error.retryAfterMs = parseRetryAfter(resp.headers?.get("retry-after"));
+  const said = providerExcerpt(body, opts?.secrets);
+  if (said) error.detail = `${resp.status} ${said}`;
+  return error;
+}
+
+/**
+ * Replaces half an emoji, left where a text was cut, by U+FFFD. llama-server answers 500 to the whole request otherwise.
+ * Every supported Node has toWellFormed, the ES2022 type library does not list it.
+ */
+function wellFormed(text: string): string {
+  return (text as string & { toWellFormed(): string }).toWellFormed();
 }
 
 function validateVector(vector: unknown, expectedDimensions: number, position: number): number[] {
@@ -124,7 +173,7 @@ class OpenAIEmbeddings implements EmbeddingProvider {
   async embedBatch(texts: string[]): Promise<number[][]> {
     const sanitized = texts.map((t) => {
       if (!t || typeof t !== "string") return " ";
-      return t.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, "").trim() || " ";
+      return wellFormed(t.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, "").trim() || " ");
     });
     let resp: Response;
     try {
@@ -148,16 +197,17 @@ class OpenAIEmbeddings implements EmbeddingProvider {
       });
     }
     if (!resp.ok) {
-      const body = await resp.text();
-      throw classifyHttpError("OpenAI Embeddings", resp.status, body, {
-        apiKeyEnvVar: "EMBEDDING_API_KEY",
-        secrets: [this.apiKey],
-      });
+      const opts = { apiKeyEnvVar: "EMBEDDING_API_KEY", secrets: [this.apiKey] };
+      throw await responseError("OpenAI Embeddings", resp, opts, new URL(this.baseUrl).hostname);
     }
     let responseBody: any;
     try {
       responseBody = await resp.json();
-    } catch {
+    } catch (err) {
+      // A connection lost halfway through the body is a network error, not a bad answer.
+      if (!(err instanceof SyntaxError)) {
+        throw classifyFetchError("OpenAI Embeddings", err, { secrets: [this.apiKey] });
+      }
       throw invalidEmbeddingResponse("body is not valid JSON");
     }
     if (!Array.isArray(responseBody?.data)) {
@@ -240,7 +290,8 @@ class OllamaEmbeddings implements EmbeddingProvider {
     return result;
   }
 
-  async embedBatch(texts: string[]): Promise<number[][]> {
+  async embedBatch(input: string[]): Promise<number[][]> {
+    const texts = input.map(wellFormed);
     let resp: Response;
     try {
       resp = await fetch(`${this.baseUrl}/api/embed`, {
@@ -252,16 +303,14 @@ class OllamaEmbeddings implements EmbeddingProvider {
     } catch (err: any) {
       throw classifyFetchError("Ollama", err);
     }
-    if (!resp.ok) {
-      const body = await resp.text();
-      throw classifyHttpError("Ollama", resp.status, body);
-    }
+    if (!resp.ok) throw await responseError("Ollama", resp);
     const data = (await resp.json()) as any;
     if (!data.embeddings || !Array.isArray(data.embeddings)) {
       throw new ProviderError(
         "Ollama",
         "Unexpected response format (missing embeddings array)",
         "Check that Ollama is up to date and the model supports embeddings",
+        resp.status,
       );
     }
     if (data.embeddings.length !== texts.length) {
@@ -269,6 +318,7 @@ class OllamaEmbeddings implements EmbeddingProvider {
         "Ollama",
         `Invalid embedding response: returned ${data.embeddings.length} vectors for ${texts.length} inputs`,
         "Check that Ollama is up to date and the model supports embeddings",
+        resp.status,
       );
     }
     const expectedDimensions = this.dimensions || data.embeddings[0]?.length;
@@ -277,6 +327,7 @@ class OllamaEmbeddings implements EmbeddingProvider {
         "Ollama",
         "Invalid embedding response: vector dimensions are missing",
         "Check that Ollama is up to date and the model supports embeddings",
+        resp.status,
       );
     }
     if (
@@ -291,6 +342,7 @@ class OllamaEmbeddings implements EmbeddingProvider {
         "Ollama",
         "Invalid embedding response: vectors contain invalid values or dimensions",
         "Check that Ollama is up to date and the model supports embeddings",
+        resp.status,
       );
     }
     if (!this.initialized) {
@@ -319,7 +371,8 @@ class VoyageEmbeddings implements EmbeddingProvider {
     return result;
   }
 
-  async embedBatch(texts: string[]): Promise<number[][]> {
+  async embedBatch(input: string[]): Promise<number[][]> {
+    const texts = input.map(wellFormed);
     let resp: Response;
     try {
       resp = await fetch("https://api.voyageai.com/v1/embeddings", {
@@ -335,8 +388,7 @@ class VoyageEmbeddings implements EmbeddingProvider {
       throw classifyFetchError("VoyageAI", err, { apiKeyEnvVar: "EMBEDDING_API_KEY" });
     }
     if (!resp.ok) {
-      const body = await resp.text();
-      throw classifyHttpError("VoyageAI", resp.status, body, { apiKeyEnvVar: "EMBEDDING_API_KEY" });
+      throw await responseError("VoyageAI", resp, { apiKeyEnvVar: "EMBEDDING_API_KEY", secrets: [this.apiKey] });
     }
     const data = (await resp.json()) as any;
     if (!data.data || !Array.isArray(data.data)) {
@@ -344,6 +396,7 @@ class VoyageEmbeddings implements EmbeddingProvider {
         "VoyageAI",
         "Unexpected response format (missing data array)",
         "Check the API key and model name are correct",
+        resp.status,
       );
     }
     if (this.dimensions === 0 || this.dimensions === 1024) {
