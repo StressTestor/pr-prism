@@ -9,6 +9,16 @@ export interface FetchOptions {
   maxItems?: number;
   batchSize?: number;
   onProgress?: (fetched: number, total: number) => void;
+  /** GraphQL only: called once, when the listing has been read. */
+  onEnd?: (end: ListingEnd) => void;
+}
+
+/** How a GraphQL listing ended. */
+export interface ListingEnd {
+  /** Size of the whole listing by GitHub's count, also when `since` or `maxItems` cut the result short. */
+  totalCount: number;
+  /** False when a page came back empty, or could not be asked for, although GitHub counts more rows than it returned. */
+  complete: boolean;
 }
 
 export type CIStatus = "success" | "failure" | "pending" | "unknown";

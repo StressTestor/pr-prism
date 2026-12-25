@@ -126,17 +126,7 @@ Hosting git repositories or replacing interactive human code reviews.
         totalCount: 2,
         nodes: [{ state: "APPROVED" }, { state: "APPROVED" }],
       },
-      commits: {
-        nodes: [
-          {
-            commit: {
-              statusCheckRollup: {
-                state: "SUCCESS",
-              },
-            },
-          },
-        ],
-      },
+      statusCheckRollup: { state: "SUCCESS" },
       closingIssuesReferences: {
         nodes: [{ number: 50, repository: { nameWithOwner: repoFull } }],
       },
@@ -165,17 +155,7 @@ Hosting git repositories or replacing interactive human code reviews.
         totalCount: 0,
         nodes: [],
       },
-      commits: {
-        nodes: [
-          {
-            commit: {
-              statusCheckRollup: {
-                state: "PENDING",
-              },
-            },
-          },
-        ],
-      },
+      statusCheckRollup: { state: "PENDING" },
       closingIssuesReferences: {
         nodes: [{ number: 50, repository: { nameWithOwner: repoFull } }],
       },
@@ -566,7 +546,7 @@ Hosting git repositories or replacing interactive human code reviews.
               labels: { nodes: [] },
               files: { nodes: [] },
               reviews: { totalCount: 0, nodes: [] },
-              commits: { nodes: [] },
+              statusCheckRollup: null,
             },
           ],
         },

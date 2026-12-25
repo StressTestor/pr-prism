@@ -236,14 +236,14 @@ describe("GraphQL response → PRItem mapping", () => {
         totalCount: 3,
         nodes: [{ path: "src/auth.ts" }, { path: "src/__tests__/auth.test.ts" }, { path: "README.md" }],
       },
-      commits: { nodes: [{ commit: { statusCheckRollup: { state: "SUCCESS" } } }] },
+      statusCheckRollup: { state: "SUCCESS" },
     };
 
     // Simulate the mapping from fetchPRsGraphQL
     const fileNodes: string[] = node.files.nodes.map((f) => f.path);
     const foundTests = hasTestFiles(fileNodes);
     const hasTests = foundTests ? true : node.files.totalCount > 100 ? undefined : false;
-    const ciStatus = mapCIStatus(node.commits.nodes[0].commit.statusCheckRollup.state);
+    const ciStatus = mapCIStatus(node.statusCheckRollup.state);
 
     expect(ciStatus).toBe("success");
     expect(hasTests).toBe(true);

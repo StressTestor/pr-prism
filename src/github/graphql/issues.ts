@@ -11,6 +11,7 @@ export async function fetchIssuesGraphQL(context: GitHubContext, opts: FetchOpti
   const gqlStates = state === "all" ? ["OPEN", "CLOSED"] : state === "closed" ? ["CLOSED"] : ["OPEN"];
   let cursor: string | null = null;
   let totalCount = 0;
+  let complete = true;
   const repoFull = `${context.owner}/${context.repo}`;
   const seenNumbers = new Set<number>();
   const seenCursors = new Set<string>();
@@ -55,13 +56,17 @@ export async function fetchIssuesGraphQL(context: GitHubContext, opts: FetchOpti
     }
     totalCount = issues.totalCount;
 
-    if (!issues.nodes || issues.nodes.length === 0) break;
+    if (!issues.nodes || issues.nodes.length === 0) {
+      complete = seenNumbers.size >= totalCount;
+      break;
+    }
 
     for (const issue of issues.nodes) {
       if (items.length >= maxItems) break;
 
       if (since && new Date(issue.updatedAt) < new Date(since)) {
         onProgress?.(items.length, items.length);
+        opts.onEnd?.({ totalCount, complete });
         return items;
       }
 
@@ -80,11 +85,13 @@ export async function fetchIssuesGraphQL(context: GitHubContext, opts: FetchOpti
     if (!issues.pageInfo?.hasNextPage) break;
     const nextCursor = issues.pageInfo.endCursor;
     if (!nextCursor || nextCursor === cursor || seenCursors.has(nextCursor)) {
+      complete = seenNumbers.size >= totalCount;
       break;
     }
     seenCursors.add(nextCursor);
     cursor = nextCursor;
   }
 
+  opts.onEnd?.({ totalCount, complete });
   return items;
 }

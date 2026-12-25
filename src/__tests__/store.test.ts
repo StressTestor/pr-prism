@@ -394,6 +394,18 @@ describe("closesIssues metadata round-trip", () => {
     store.close();
   });
 
+  it("getIdsWithoutEmbedding lists only this repo's rows whose vector is gone", () => {
+    const path = tmpDb();
+    dbs.push(path);
+    const store = seeded(path);
+    expect(store.getIdsWithoutEmbedding("owner/repo")).toEqual([]);
+    store.dropVecItems();
+    store.initVecItems();
+    expect(store.getIdsWithoutEmbedding("owner/repo")).toEqual(["owner/repo:pr:10"]);
+    expect(store.getIdsWithoutEmbedding("other/repo")).toEqual([]);
+    store.close();
+  });
+
   it("refreshMetadata on a missing id is a no-op", () => {
     const path = tmpDb();
     dbs.push(path);

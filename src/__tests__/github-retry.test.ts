@@ -99,18 +99,21 @@ describe("Retry behavior & API failures", () => {
     expect(sleepMock).toHaveBeenCalledTimes(4);
   });
 
-  it("throws when API returns null or undefined", async () => {
-    const fnNull = vi.fn().mockResolvedValue(null);
-    await expect(withRetryBackoff(fnNull)).rejects.toThrow("API returned empty response");
+  it.each([null, undefined])("retries when the API returns %s and throws when it keeps doing so", async (nothing) => {
+    const sleepMock = vi.fn();
+    const once = vi.fn().mockResolvedValueOnce(nothing).mockResolvedValue("ok");
+    expect(await withRetryBackoff(once, undefined, sleepMock)).toBe("ok");
+    expect(sleepMock.mock.calls).toEqual([[5000]]);
 
-    const fnUndefined = vi.fn().mockResolvedValue(undefined);
-    await expect(withRetryBackoff(fnUndefined)).rejects.toThrow("API returned empty response");
+    const always = vi.fn().mockResolvedValue(nothing);
+    await expect(withRetryBackoff(always, undefined, sleepMock)).rejects.toThrow("API returned empty response");
+    expect(always).toHaveBeenCalledTimes(5);
   });
 
-  it("throws immediately on GraphQL empty result or missing pullRequests", async () => {
-    const client = new GitHubClient("token", "owner", "repo");
+  it("throws on GraphQL results that stay empty or lack pullRequests", async () => {
+    const client = new GitHubClient("token", "owner", "repo", undefined, async () => {});
     (client as any).octokit = {
-      graphql: vi.fn().mockResolvedValueOnce(null),
+      graphql: vi.fn().mockResolvedValue(null),
     };
 
     // null return gets caught by withBackoff as "API returned empty response"

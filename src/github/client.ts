@@ -3,6 +3,9 @@ import type { VectorStore } from "../store.js";
 import type { PRItem, RateLimitInfo } from "../types.js";
 import { createWriteGate, type WriteGate } from "../write-gate.js";
 import {
+  type Changes,
+  type ChangesOptions,
+  fetchChangesGraphQL,
   fetchIssuesGraphQL,
   fetchPRsGraphQL,
   getAuthorMergeCountGraphQL,
@@ -33,6 +36,7 @@ export class GitHubClient {
   private repo: string;
   private rateLimiter: RateLimiter;
   private gate: WriteGate;
+  private hadAnswer = false;
 
   private sleepFn?: (ms: number) => Promise<void>;
 
@@ -85,7 +89,14 @@ export class GitHubClient {
   }
 
   async withBackoff<T>(fn: (attempt: number, retry: RetryInfo) => Promise<T>): Promise<T> {
-    return withRetryBackoff(fn, () => this.rateLimiter.get(), this.sleepFn);
+    const result = await withRetryBackoff(
+      fn,
+      () => this.rateLimiter.get(),
+      this.sleepFn,
+      () => this.hadAnswer,
+    );
+    this.hadAnswer = true;
+    return result;
   }
 
   // ── GraphQL methods ───────────────────────────────────────────
@@ -96,6 +107,11 @@ export class GitHubClient {
 
   async fetchIssuesGraphQL(opts: FetchOptions = {}): Promise<PRItem[]> {
     return fetchIssuesGraphQL(this.context, opts);
+  }
+
+  /** For a repeat scan: only what can have changed since the last finished one. */
+  async fetchChangesGraphQL(opts: ChangesOptions): Promise<Changes> {
+    return fetchChangesGraphQL(this.context, opts);
   }
 
   async getAuthorMergeCountGraphQL(author: string): Promise<number> {

@@ -10,7 +10,6 @@ export function normalizeGraphQLPR(pr: any, repoFull: string): PRItem {
   const fileNodes: string[] = (pr.files?.nodes || []).map((f: any) => f.path);
   const fileTotalCount: number = pr.files?.totalCount || 0;
   const hasTests = determineHasTests(fileNodes, fileTotalCount);
-  const ciRollup = pr.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state;
 
   return {
     number: pr.number,
@@ -30,7 +29,7 @@ export function normalizeGraphQLPR(pr: any, repoFull: string): PRItem {
     additions: pr.additions,
     deletions: pr.deletions,
     changedFiles: pr.changedFiles,
-    ciStatus: mapCIStatus(ciRollup),
+    ciStatus: mapCIStatus(pr.statusCheckRollup?.state),
     reviewCount: pr.reviews?.totalCount || 0,
     hasTests,
     closesIssues: mapClosingIssues(pr.closingIssuesReferences, repoFull),

@@ -118,3 +118,11 @@ export function preserveItemMetadata(
     provenance,
   };
 }
+
+/**
+ * Metadata of a PR that a repeat scan only refreshed. Its head commit is the stored one, so what was read from the diff
+ * still holds, and so does the length of the body, because editing it would have moved updatedAt.
+ */
+export function refreshedMetadata(pr: PRItem, stored: Record<string, unknown>): ItemMetadata {
+  return { ...preserveItemMetadata(itemMetadata(pr), stored), bodyLength: stored.bodyLength as number };
+}

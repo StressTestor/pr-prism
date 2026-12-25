@@ -13,11 +13,14 @@ import {
   prepareEmbeddingText,
 } from "./embeddings.js";
 import { ProviderError, providerExcerpt } from "./errors.js";
+import type { Changes, ScanSeen } from "./github/graphql/index.js";
+import type { ListingEnd } from "./github/types.js";
 import { GitHubClient } from "./github.js";
 import { applyLabelActions, ensureLabelsExist, type LabelAction, labelSummary } from "./labels.js";
-import { itemMetadata, preserveItemMetadata } from "./metadata.js";
+import { type ItemMetadata, itemMetadata, preserveItemMetadata, refreshedMetadata } from "./metadata.js";
 import { classifyClusterRelation } from "./relations.js";
 import { escapeTableCell, sanitizeTitle } from "./sanitize.js";
+import { dropScanRecord, planScan, saveScanRecord, seenInFull } from "./scan-record.js";
 import { buildScorerContext, rankPRs } from "./scorer.js";
 import { cosineSimilarity, isZeroVector } from "./similarity.js";
 import {
@@ -146,14 +149,21 @@ export async function reEmbedStoredItems(
 
 export async function runScan(
   ctx: PipelineContext,
-  opts: { since?: string; state?: string; useRest?: boolean; json?: boolean },
+  opts: { since?: string; state?: string; useRest?: boolean; json?: boolean; full?: boolean },
 ) {
   const { config, env, repoFull, github, store } = ctx;
   const since = opts.since ? parseDuration(opts.since) : undefined;
   const stateArg = opts.state || "open";
   const states = (stateArg === "all" ? "open,closed" : stateArg).split(",") as Array<"open" | "closed">;
 
+  // Only a scan of everything that is open can build on the last one and be built on
+  const isDefaultScan = !opts.useRest && !since && stateArg === "open";
+  const plan = isDefaultScan ? planScan(store, repoFull, config.max_prs, opts.full) : undefined;
+  const storedAtStart = store.getUpdateTimes(repoFull);
+
   const allItems: PRItem[] = [];
+  let changes: Changes | undefined;
+  let seen: ScanSeen | undefined;
 
   if (opts.useRest) {
     // REST fallback — no deep scan signals
@@ -179,9 +189,27 @@ export async function runScan(
 
       allItems.push(...prs, ...issues);
     }
+  } else if (plan?.record) {
+    const spinner = ora(`Checking what changed in ${repoFull} since ${plan.record.finishedAt}...`).start();
+    changes = await github.fetchChangesGraphQL({
+      ...plan.changes,
+      onProgress: (done, all) => {
+        spinner.text = `Refreshing open PRs... ${done}/${all}`;
+      },
+    });
+    spinner.succeed(
+      `Read ${changes.prs.length} PRs and ${changes.issues.length} issues in full, refreshed ${changes.unmovedPRs.length} other open PRs`,
+    );
+    allItems.push(...changes.prs, ...changes.issues);
+    seen = changes.seen;
   } else {
     // GraphQL — gets CI, reviews, test files inline
+    if (plan) ora().info(`Full pass: ${plan.fullPassBecause}`);
     for (const state of states) {
+      const lists: Record<"PRs" | "issues", ListingEnd> = {
+        PRs: { totalCount: 0, complete: true },
+        issues: { totalCount: 0, complete: true },
+      };
       const spinner = ora(`Fetching ${state} PRs from ${repoFull} (GraphQL)...`).start();
       const prs = await github.fetchPRsGraphQL({
         since,
@@ -189,6 +217,9 @@ export async function runScan(
         maxItems: config.max_prs,
         onProgress: (fetched, total) => {
           spinner.text = `Fetching ${state} PRs... ${fetched}/${total}`;
+        },
+        onEnd: (end) => {
+          lists.PRs = end;
         },
       });
       spinner.succeed(`Fetched ${prs.length} ${state} PRs (with CI, reviews, tests)`);
@@ -201,19 +232,30 @@ export async function runScan(
         onProgress: (fetched, total) => {
           issueSpinner.text = `Fetching ${state} issues... ${fetched}/${total}`;
         },
+        onEnd: (end) => {
+          lists.issues = end;
+        },
       });
       issueSpinner.succeed(`Fetched ${issues.length} ${state} issues`);
 
       allItems.push(...prs, ...issues);
+      seen = seenInFull(prs, issues, lists, config.max_prs);
     }
   }
 
   const rl = github.getRateLimit();
   console.log(chalk.dim(`API budget: ${rl.remaining}/${rl.limit} remaining`));
 
+  // REST spells some authors differently, and a repeat scan would not read those issues again
+  if (opts.useRest) dropScanRecord(store, repoFull);
+
+  const refresh = (row: StoreItem, metadata: ItemMetadata) => {
+    // Write only on drift so a quiet repo costs zero UPDATEs per scan.
+    if (JSON.stringify(metadata) !== JSON.stringify(row.metadata)) store.refreshMetadata(row.id, metadata);
+  };
+
   // Filter unchanged — also detect items with missing embeddings (crash recovery)
   const newItems: PRItem[] = [];
-  let skipped = 0;
   let recovered = 0;
   for (const item of allItems) {
     const existing = store.getByNumber(repoFull, item.number);
@@ -223,12 +265,7 @@ export async function runScan(
       if (hasEmbedding) {
         // Unchanged text, but ciStatus/reviewCount/labels/closesIssues drift
         // without bumping updatedAt — keep them current, skip the embedding.
-        // Write only on drift so a quiet repo costs zero UPDATEs per scan.
-        const fresh = preserveItemMetadata(itemMetadata(item), existing.metadata);
-        if (JSON.stringify(fresh) !== JSON.stringify(existing.metadata)) {
-          store.refreshMetadata(existing.id, fresh);
-        }
-        skipped++;
+        refresh(existing, preserveItemMetadata(itemMetadata(item), existing.metadata));
       } else {
         recovered++;
         newItems.push(item);
@@ -237,6 +274,13 @@ export async function runScan(
       newItems.push(item);
     }
   }
+  for (const pr of changes?.unmovedPRs ?? []) {
+    const existing = store.getByNumber(repoFull, pr.number);
+    // Another scan of the same database may have stored a newer version in the meantime
+    if (existing?.updatedAt === pr.updatedAt) refresh(existing, refreshedMetadata(pr, existing.metadata));
+  }
+  const total = changes?.total ?? allItems.length;
+  const skipped = total - newItems.length;
 
   if (skipped > 0 || recovered > 0) {
     let msg = `Skipping ${skipped} unchanged items`;
@@ -313,6 +357,10 @@ export async function runScan(
       }
 
       const existing = store.getByNumber(repoFull, item.number);
+      // Keep a newer version that another scan stored since this one started. A row that was newer from the start is
+      // replaced: the time went back on GitHub, and the item would count as changed in every scan.
+      const storedAt = existing?.updatedAt;
+      if (storedAt && storedAt > item.updatedAt && storedAt !== storedAtStart.get(item.number)) continue;
       const metadata = preserveItemMetadata(itemMetadata(item), existing?.metadata);
 
       rows.push({
@@ -353,8 +401,9 @@ export async function runScan(
   }
 
   store.setMeta("last_embed_date", new Date().toISOString());
+  const leftOut = plan && seen && saveScanRecord(store, repoFull, config.max_prs, seen, plan.record);
 
-  let embedMsg = `Embedded ${newItems.length - withoutVector.length} new items (${skipped} unchanged, ${allItems.length} total)`;
+  let embedMsg = `Embedded ${newItems.length - withoutVector.length} new items (${skipped} unchanged, ${total} total)`;
   if (firstRefusal) {
     const reason = providerExcerpt(firstRefusal.detail ?? firstRefusal.reason, [env.EMBEDDING_API_KEY]);
     const named = withoutVector.slice(0, 10).join(", ");
@@ -365,6 +414,7 @@ export async function runScan(
     );
   }
   embedSpinner.succeed(embedMsg);
+  if (leftOut) ora().warn(leftOut);
 
   const stats = store.getStats(repoFull);
 
@@ -376,7 +426,7 @@ export async function runScan(
         newItems: newItems.length,
         withoutVector: withoutVector.length,
         skipped,
-        total: allItems.length,
+        total,
         ...stats,
       }),
     );

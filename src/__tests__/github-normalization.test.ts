@@ -28,7 +28,7 @@ describe("Metadata normalizers - partial and missing data", () => {
       // labels missing
       // reviews missing
       // files missing
-      // commits missing
+      // statusCheckRollup missing
       // closingIssuesReferences missing
     };
 
