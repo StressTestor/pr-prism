@@ -71,7 +71,7 @@ export function registerDecideCommand(program: Command): void {
         return;
       }
 
-      const ctx = await createPipelineContext(opts.repo, { dbPath });
+      const ctx = await createPipelineContext(opts.repo, { dbPath, deferEmbedder: true });
       const jevEnabled = isJevEnabled({ config: ctx.config, env: ctx.env });
       // Dry-run makes no API calls and --mock is the offline provider, so both stay
       // available while Jev is disabled. Anything that would reach Jev fails here,

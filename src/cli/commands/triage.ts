@@ -49,7 +49,7 @@ export function registerTriageCommand(program: Command): void {
 
         // Dupes: cross-repo if multi
         store?.close();
-        const ctx = await createPipelineContext(repos[0]);
+        const ctx = await createPipelineContext(repos[0], { deferEmbedder: true });
         store = ctx.store;
         if (isMultiRepo) {
           await runDupesMulti(ctx, repos, { applyLabels: opts.applyLabels, dryRun: opts.dryRun, output: opts.output });

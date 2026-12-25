@@ -1,4 +1,4 @@
-import { classifyFetchError, classifyHttpError, ProviderError } from "./errors.js";
+import { classifyFetchError, classifyHttpError, dimensionMismatchError, ProviderError } from "./errors.js";
 import { endpointFingerprint, normalizeHttpBaseUrl } from "./provider-url.js";
 import type { EmbeddingProvider } from "./types.js";
 
@@ -7,6 +7,11 @@ export interface ProviderConfig {
   apiKey?: string;
   model: string;
   baseUrl?: string;
+  /**
+   * Looks up the model's native vector size where an earlier run recorded it. Only Ollama calls this, because only
+   * Ollama has to be asked for the size: with an answer, no request is sent before the first embed.
+   */
+  recordedNativeDimensions?: () => number | undefined;
   dimensions?: number;
   /** Aborts the provider's requests. Without one a request waits as long as fetch does. */
   signal?: AbortSignal;
@@ -219,6 +224,10 @@ class OllamaEmbeddings implements EmbeddingProvider {
     this.baseUrl = normalizeHttpBaseUrl(config.baseUrl || "http://localhost:11434");
   }
 
+  get nativeDimensions(): number {
+    return this.dimensions;
+  }
+
   async init(): Promise<void> {
     if (this.initialized) return;
     const probe = await this.embed("dimension probe");
@@ -369,6 +378,30 @@ class JinaEmbeddings implements EmbeddingProvider {
   }
 }
 
+/**
+ * Puts the size probe off to the first embed, for a caller that has the size on record and may never embed. The probe
+ * then still comes before any vector is handed out, so a model that changed under the same name cannot add vectors of
+ * another size to the database.
+ */
+function probeOnFirstEmbed(provider: OllamaEmbeddings, recorded: number): EmbeddingProvider {
+  const probe = async () => {
+    await provider.init();
+    if (provider.dimensions !== recorded) throw dimensionMismatchError(recorded, provider.dimensions);
+  };
+  return {
+    dimensions: recorded,
+    nativeDimensions: recorded,
+    embed: async (text) => {
+      await probe();
+      return provider.embed(text);
+    },
+    embedBatch: async (texts) => {
+      await probe();
+      return provider.embedBatch(texts);
+    },
+  };
+}
+
 function withLocalDimensions(provider: EmbeddingProvider, dimensions?: number): EmbeddingProvider {
   if (dimensions === undefined || dimensions === provider.dimensions) return provider;
   if (dimensions > provider.dimensions) {
@@ -379,6 +412,7 @@ function withLocalDimensions(provider: EmbeddingProvider, dimensions?: number): 
   }
   return {
     dimensions,
+    nativeDimensions: provider.nativeDimensions,
     embed: async (text) => (await provider.embed(text)).slice(0, dimensions),
     embedBatch: async (texts) => (await provider.embedBatch(texts)).map((vector) => vector.slice(0, dimensions)),
   };
@@ -393,6 +427,8 @@ export async function createEmbeddingProvider(config: ProviderConfig): Promise<E
       return withLocalDimensions(new KimiEmbeddings(config), config.dimensions);
     case "ollama": {
       const provider = new OllamaEmbeddings(config);
+      const recorded = config.recordedNativeDimensions?.();
+      if (recorded !== undefined) return withLocalDimensions(probeOnFirstEmbed(provider, recorded), config.dimensions);
       await provider.init();
       return withLocalDimensions(provider, config.dimensions);
     }

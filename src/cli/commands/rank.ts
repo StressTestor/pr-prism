@@ -10,7 +10,7 @@ export function registerRankCommand(program: Command): void {
     .option("--json", "Output results as NDJSON")
     .option("-r, --repo <owner/repo>", "Repository")
     .action(async (opts) => {
-      const ctx = await createPipelineContext(opts.repo);
+      const ctx = await createPipelineContext(opts.repo, { deferEmbedder: true });
       try {
         await runRank(ctx, { top: parseInt(opts.top, 10) || 20, explain: opts.explain, json: opts.json });
       } finally {
