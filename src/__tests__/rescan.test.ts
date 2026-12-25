@@ -13,6 +13,7 @@ import {
   FakeGitHub,
   type FakeItem,
   type FakeRequest,
+  json,
   partlyAnswered,
   REPO,
   refused200,
@@ -28,6 +29,7 @@ describe("repeat scan", () => {
   let github: FakeGitHub;
   let sleeps: number[];
   let stderr: string;
+  let whileEmbedding: (() => void) | undefined;
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), "prism-repeat-"));
@@ -35,6 +37,7 @@ describe("repeat scan", () => {
     github = new FakeGitHub();
     sleeps = [];
     stderr = "";
+    whileEmbedding = undefined;
     vi.spyOn(console, "warn").mockImplementation(() => {});
     vi.spyOn(console, "error").mockImplementation(() => {});
     vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
@@ -69,8 +72,14 @@ describe("repeat scan", () => {
     const lines: string[] = [];
     const log = vi.spyOn(console, "log").mockImplementation((line) => void lines.push(String(line)));
     const client = github.client(async (ms) => void sleeps.push(ms));
+    const ctx = scanContext(store, client, maxItems);
+    const { embedBatch } = ctx.embedder;
+    ctx.embedder.embedBatch = async (texts) => {
+      whileEmbedding?.();
+      return embedBatch(texts);
+    };
     try {
-      await runScan(scanContext(store, client, maxItems), { ...opts, json: true });
+      await runScan(ctx, { ...opts, json: true });
     } finally {
       log.mockRestore();
     }
@@ -342,9 +351,19 @@ describe("repeat scan", () => {
       expect(await scan()).toEqual({ newItems: 0, skipped: 20, total: 20 });
       expect(JSON.stringify(row(prs[4]))).toBe(before);
       expect(meta(prs[5]).reviewCount).toBe(3);
+    });
 
+    it("finds a PR again that was hidden for a while, although its update time did not change", async () => {
+      const { prs } = fill(20, 1);
       await scan();
-      expect(askedIds()).not.toContain(prs[4].node.id);
+      github.remove(prs[4]);
+      await scan();
+      await scan();
+      github.items.set(prs[4].node.id, prs[4]);
+      github.updateSilently(prs[4], { reviews: { totalCount: 2 } });
+
+      expect(await scan()).toEqual({ newItems: 0, skipped: 21, total: 21 });
+      expect(meta(prs[4]).reviewCount).toBe(2);
     });
   });
 
@@ -392,6 +411,26 @@ describe("repeat scan", () => {
       expect(store.getEmbedding(row(issues[3]).id)).toBeDefined();
     });
 
+    it("gets to every open issue without a vector, also when there are more than max_prs rows to ask for", async () => {
+      const { issues } = fill(1, 20);
+      await scan({}, 20);
+      github.now += DAY;
+      for (const issue of issues.slice(10)) github.close(issue);
+      for (let i = 0; i < 10; i++) github.add("Issue");
+      await scan({}, 20);
+      // what `prism re-embed` of another repo in the same database does
+      (store as any).db.prepare("DELETE FROM vec_items").run();
+
+      await scan({}, 20);
+      await scan({}, 20);
+
+      const open = github.list("Issue");
+      expect(open).toHaveLength(20);
+      expect(open.filter((issue) => !store.getEmbedding(row(issue).id))).toEqual([]);
+      await scan({}, 20);
+      expect(askedIds().filter((id) => id.startsWith("Issue"))).toEqual([]);
+    });
+
     it("asks once for an issue that turns out to be closed", async () => {
       const { issues } = fill(5, 20);
       await scan();
@@ -402,8 +441,48 @@ describe("repeat scan", () => {
       expect(await scan()).toEqual({ newItems: 0, skipped: 24, total: 24 });
       expect(askedIds()).toContain(issues[3].node.id);
 
+      for (let i = 0; i < 2; i++) {
+        await scan();
+        expect(askedIds()).not.toContain(issues[3].node.id);
+      }
+    });
+
+    it("asks again for an issue that was closed, came back and could not be embedded", async () => {
+      const { issues } = fill(5, 20);
       await scan();
-      expect(askedIds()).not.toContain(issues[3].node.id);
+      github.now += DAY;
+      github.close(issues[3]);
+      dropVector(issues[3]);
+      await scan();
+      github.now += DAY;
+      github.reopen(issues[3]);
+      // a later one, so that the next scan does not list the first again
+      github.now += DAY;
+      github.update(issues[5]);
+      const upsert = store.upsert.bind(store);
+      const spy = vi.spyOn(store, "upsert").mockImplementation((item) => {
+        upsert(item);
+        if (item.number === issues[3].node.number) dropVector(issues[3]);
+      });
+      await scan();
+      spy.mockRestore();
+      expect(store.getEmbedding(row(issues[3]).id)).toBeUndefined();
+
+      expect((await scan()).newItems).toBe(1);
+      expect(askedIds()).toContain(issues[3].node.id);
+      expect(store.getEmbedding(row(issues[3]).id)).toBeDefined();
+    });
+
+    it("asks again for an issue that GitHub did not find", async () => {
+      const { issues } = fill(5, 20);
+      await scan();
+      dropVector(issues[3]);
+      github.remove(issues[3]);
+      expect((await scan()).newItems).toBe(0);
+      github.items.set(issues[3].node.id, issues[3]);
+
+      expect((await scan()).newItems).toBe(1);
+      expect(store.getEmbedding(row(issues[3]).id)).toBeDefined();
     });
   });
 
@@ -596,6 +675,295 @@ describe("repeat scan", () => {
     });
   });
 
+  describe("when GitHub leaves something out", () => {
+    const rows = (type: "pr" | "issue") => store.getAllItems(REPO).filter((item) => item.type === type).length;
+    const hasRecord = () => JSON.parse(store.getMeta(`scan_record:${REPO}`) ?? "null")?.openPRs !== undefined;
+
+    /** Reworks the first answer to a request that fits. */
+    function tamper(fits: (request: FakeRequest) => boolean, rework: (body: any, request: FakeRequest) => void) {
+      let done = false;
+      github.intercept = async (request, _count, answer) => {
+        if (done || !fits(request)) return;
+        done = true;
+        const body = await answer().json();
+        rework(body, request);
+        return json(body);
+      };
+    }
+
+    const lists = [
+      ["prs", "pullRequests"],
+      ["issues", "issues"],
+    ] as const;
+    type Gap = [name: string, page: 1 | 2, returned: number, rework: (list: any, request: FakeRequest) => void];
+    const gaps: Gap[] = [
+      [
+        "a first page without rows",
+        1,
+        0,
+        (list) => Object.assign(list, { nodes: [], pageInfo: { hasNextPage: false } }),
+      ],
+      ["a second page without rows", 2, 100, (list) => Object.assign(list, { nodes: [] })],
+      ["no cursor for the third page", 2, 200, (list) => Object.assign(list.pageInfo, { endCursor: null })],
+      ["the same cursor twice", 2, 200, (list, r) => Object.assign(list.pageInfo, { endCursor: r.variables.cursor })],
+    ];
+    it.each(
+      lists.flatMap(([kind, field]) => gaps.map((gap) => [kind, gap[0], field, gap[1], gap[2], gap[3]] as const)),
+    )("stores what it got but builds nothing on it (%s: %s)", async (kind, _name, field, page, returned, rework) => {
+      fill(250, 250);
+      tamper(
+        (r) => r.kind === kind && (r.variables.cursor === null) === (page === 1),
+        (body, r) => rework(body.data.repository[field], r),
+      );
+
+      expect(await scan()).toEqual({ newItems: 250 + returned, skipped: 0, total: 250 + returned });
+      expect(stderr).toMatch(/ended early.* reads everything again/);
+      expect(hasRecord()).toBe(false);
+
+      await scan();
+      expect(count("nodes")).toBe(0);
+      expect([rows("pr"), rows("issue")]).toEqual([250, 250]);
+      expect(stderr).not.toContain("ended early");
+      await scan();
+      expect(count("nodes")).toBeGreaterThan(0);
+    });
+
+    it("accepts a last page that is empty because its items closed", async () => {
+      const { prs } = fill(101, 1);
+      github.intercept = (request) => {
+        if (request.kind === "prs" && request.variables.cursor) github.close(prs[0]);
+      };
+      await scan();
+      expect(count("prs")).toBe(2);
+      expect(stderr).not.toContain("ended early");
+      expect(hasRecord()).toBe(true);
+    });
+
+    it("does the same when the list of new PRs of a repeat scan ends early", async () => {
+      fill(20, 1);
+      await scan();
+      const added = Array.from({ length: 150 }, () => {
+        github.now += 60_000;
+        return github.add("PullRequest");
+      });
+      tamper(
+        (r) => r.kind === "prs" && r.variables.cursor !== null,
+        (body) => Object.assign(body.data.repository.pullRequests, { nodes: [] }),
+      );
+
+      // the 50 PRs without a row are not among the unchanged ones
+      expect(await scan()).toEqual({ newItems: 100, skipped: 21, total: 121 });
+      expect(stderr).toMatch(/ended early.* reads everything again/);
+
+      await scan();
+      expect(added.filter((pr) => !row(pr))).toEqual([]);
+    });
+
+    const isOpen = (id: string) => github.items.get(id)?.node.state === "OPEN";
+    /** GitHub claims not to know any PR of the first batch of open ones that is asked for by id. */
+    const loseBatch = () =>
+      tamper(
+        (r) => r.kind === "nodes" && r.variables.ids.every(isOpen),
+        (body, r) => {
+          body.data.nodes = r.variables.ids.map(() => null);
+          body.errors = r.variables.ids.map((_: string, i: number) => ({ type: "NOT_FOUND", path: ["nodes", i] }));
+        },
+      );
+
+    it.each([
+      5000, 200,
+    ])("notices a batch of known PRs that wrongly came back as not found (max_prs %i)", async (cap) => {
+      const { prs } = fill(250, 5);
+      const inRange = prs.slice(-cap);
+      await scan({}, cap);
+      loseBatch();
+
+      const found = inRange.length - 100 + 5;
+      expect(await scan({}, cap)).toEqual({ newItems: 0, skipped: found, total: found });
+      expect(stderr).toMatch(/100 open PRs.* reads everything again/);
+
+      for (const pr of prs) github.updateSilently(pr, { statusCheckRollup: { state: "FAILURE" } });
+      await scan({}, cap);
+      expect(inRange.filter((pr) => meta(pr).ciStatus !== "failure")).toEqual([]);
+    });
+
+    it.each([
+      ["an open one changed after them", 0, 100],
+      ["no open one changed", 130, 49],
+    ])("does not let PRs that closed before the scan make up for missing ones (%s)", async (_name, from, lost) => {
+      const { prs } = fill(250, 5);
+      await scan();
+      github.now += DAY;
+      for (const pr of prs.slice(from, from + 120)) github.close(pr);
+      github.now += DAY;
+      if (from === 0) github.update(prs[249], { title: "later" });
+      loseBatch();
+      await scan();
+      expect(stderr).toMatch(new RegExp(`${lost} open PRs.* reads everything again`));
+    });
+
+    it("counts a PR once that the list returned and the lookup by id did not", async () => {
+      const { prs } = fill(20, 1);
+      await scan();
+      for (const pr of [prs[4], prs[5]]) {
+        github.now += DAY;
+        github.update(pr);
+      }
+      tamper(
+        (r) => r.kind === "nodes",
+        (body, r) => {
+          const i = r.variables.ids.indexOf(prs[4].node.id);
+          body.data.nodes[i] = null;
+          body.errors = [{ type: "NOT_FOUND", path: ["nodes", i] }];
+        },
+      );
+      await scan();
+
+      expect(await scan()).toEqual({ newItems: 0, skipped: 21, total: 21 });
+      expect(askedIds().filter((id) => id === prs[4].node.id)).toHaveLength(1);
+    });
+
+    it("notices a full pass that ends far below GitHub's own count", async () => {
+      fill(250, 5);
+      tamper(
+        (r) => r.kind === "prs",
+        (body) => Object.assign(body.data.repository.pullRequests.pageInfo, { hasNextPage: false }),
+      );
+      expect(await scan()).toEqual({ newItems: 105, skipped: 0, total: 105 });
+      expect(stderr).toMatch(/150 open PRs.* reads everything again/);
+      await scan();
+      expect(rows("pr")).toBe(250);
+      await scan();
+      expect(count("nodes")).toBeGreaterThan(0);
+    });
+
+    it("is not alarmed by a few PRs that move while a full pass runs", { timeout: 20_000 }, async () => {
+      const { prs } = fill(600, 1);
+      github.intercept = (request) => {
+        if (request.kind !== "prs" || !request.variables.cursor || prs[0].node.title === "moved") return;
+        github.now += DAY;
+        for (const pr of prs.slice(0, 6)) github.update(pr, { title: "moved" });
+      };
+      expect((await scan()).newItems).toBe(595);
+      expect(hasRecord()).toBe(true);
+
+      expect((await scan()).newItems).toBe(6);
+      expect(count("nodes")).toBeGreaterThan(0);
+      expect(hasRecord()).toBe(true);
+      expect(prs.slice(0, 6).map((pr) => row(pr).title)).toEqual(Array(6).fill("moved"));
+    });
+
+    it("leaves a small gap of a full pass to the next scan, which knows better", { timeout: 20_000 }, async () => {
+      fill(606, 1);
+      tamper(
+        (r) => r.kind === "prs" && count("prs") === 6,
+        (body) => Object.assign(body.data.repository.pullRequests.pageInfo, { hasNextPage: false }),
+      );
+      expect((await scan()).newItems).toBe(601);
+      expect(hasRecord()).toBe(true);
+      await scan();
+      expect(stderr).toMatch(/6 open PRs.* reads everything again/);
+      await scan();
+      expect(rows("pr")).toBe(606);
+    });
+
+    it("gets used to PRs that GitHub always counts and never lists", async () => {
+      const { prs } = fill(250, 5);
+      let neverListed = 40;
+      github.intercept = async (request, _count, answer) => {
+        if (request.kind !== "prs") return;
+        const body = await answer().json();
+        body.data.repository.pullRequests.totalCount += neverListed;
+        return json(body);
+      };
+      await scan();
+      expect(hasRecord()).toBe(false);
+      for (const opts of [{}, { full: true }, { useRest: true }, {}]) {
+        await scan(opts);
+        expect(stderr).not.toContain("reads everything again");
+      }
+      for (let i = 0; i < 3; i++) {
+        github.now += DAY;
+        github.close(prs[i]);
+        github.add("PullRequest");
+        await scan();
+        expect(count("nodes")).toBeGreaterThan(0);
+        expect(stderr).not.toContain("reads everything again");
+      }
+      // once GitHub stops counting them, another 40 are news again
+      neverListed = 0;
+      await scan();
+      neverListed = 40;
+      await scan();
+      expect(stderr).toMatch(/40 open PRs.* reads everything again/);
+    });
+
+    it("does not take PRs that close while it runs for missing ones", async () => {
+      const { prs } = fill(250, 5);
+      await scan();
+      github.now += DAY;
+      github.intercept = (request) => {
+        if (request.kind !== "nodes" || prs[0].node.state === "CLOSED") return;
+        for (const pr of prs.slice(0, 40)) github.close(pr);
+      };
+      expect(await scan()).toEqual({ newItems: 0, skipped: 215, total: 215 });
+      expect(hasRecord()).toBe(true);
+    });
+
+    it("does not take older PRs that come into range over max_prs for missing ones", async () => {
+      const { prs } = fill(100, 1);
+      await scan({}, 40);
+      for (let i = 0; i < 3; i++) {
+        github.now += DAY;
+        for (const pr of prs.slice(80 + 5 * i, 85 + 5 * i)) github.close(pr);
+        const { skipped } = await scan({}, 40);
+        expect(count("nodes")).toBeGreaterThan(0);
+        expect(hasRecord()).toBe(true);
+        // they have no row, so they are not among the unchanged ones either
+        expect(skipped).toBe(1 + 40 - 5 * (i + 1));
+      }
+    });
+  });
+
+  describe("when another scan of the same database runs at the same time", () => {
+    it.each([
+      ["keeps a newer version that it stores while this one reads", "2027-01-01T00:00:00Z", "reads", "theirs"],
+      ["keeps a newer version that it stores while this one embeds", "2027-01-01T00:00:00Z", "embeds", "theirs"],
+      ["replaces an older version", "2026-06-01T00:00:01Z", "embeds", "ours"],
+    ])("%s", async (_name, updatedAt, phase, expected) => {
+      const { prs, issues } = fill(20, 20);
+      await scan();
+      github.now += DAY;
+      const both = [prs[2], issues[2]];
+      for (const item of both) github.update(item, { title: "ours" });
+      const storeTheirs = () => {
+        for (const item of both) {
+          const theirs = { ...row(item), title: "theirs", updatedAt };
+          store.upsert({ ...theirs, embedding: new Float32Array(DIMENSIONS).fill(1) });
+        }
+      };
+      if (phase === "reads") github.intercept = () => storeTheirs();
+      else whileEmbedding = storeTheirs;
+
+      await scan();
+
+      expect(both.map((item) => row(item).title)).toEqual([expected, expected]);
+    });
+
+    it("still stores an item whose update time went back on GitHub, and only once", async () => {
+      const { issues } = fill(1, 20);
+      github.add("Issue");
+      await scan();
+      const ahead = { ...row(issues[19]), title: "ahead", updatedAt: "2027-01-01T00:00:00Z" };
+      store.upsert({ ...ahead, embedding: new Float32Array(DIMENSIONS).fill(1) });
+      github.update(issues[19], { title: "back" });
+
+      expect((await scan()).newItems).toBe(1);
+      expect(row(issues[19]).title).toBe("back");
+      expect((await scan()).newItems).toBe(0);
+    });
+  });
+
   describe("when a full pass runs instead", () => {
     const isFull = () => count("nodes") === 0 && count("prs") === 2;
 
@@ -634,17 +1002,28 @@ describe("repeat scan", () => {
       expect(isFull()).toBe(false);
     });
 
-    it("when the last one is more than seven days old, however many repeat scans ran since", async () => {
+    it("in every run of a weekly job, which starts a little earlier than a week after its last one ended", async () => {
+      vi.useFakeTimers({ now: new Date("2026-01-05T09:00:00Z"), toFake: ["Date"] });
+      fill(120, 1);
+      github.intercept = () => void vi.setSystemTime(Date.now() + 20_000);
+      for (let week = 0; week < 4; week++) {
+        vi.setSystemTime(Date.parse("2026-01-05T09:00:00Z") + week * 7 * DAY);
+        await scan();
+        expect(isFull(), `week ${week}`).toBe(true);
+      }
+    });
+
+    it("when the last one is more than 6.5 days old, however many repeat scans ran since", async () => {
       vi.useFakeTimers({ now: new Date("2026-12-01T00:00:00Z"), toFake: ["Date"] });
       fill(120, 1);
       await scan();
-      vi.setSystemTime(new Date("2026-12-07T23:00:00Z"));
+      vi.setSystemTime(new Date("2026-12-07T11:00:00Z"));
       await scan();
       expect(isFull()).toBe(false);
-      vi.setSystemTime(new Date("2026-12-08T01:00:00Z"));
+      vi.setSystemTime(new Date("2026-12-07T13:00:00Z"));
       await scan();
       expect(isFull()).toBe(true);
-      expect(stderr).toContain("7 days");
+      expect(stderr).toContain("6.5 days");
     });
 
     it.each(["nodeId", "headRefOid"])("when an open PR is stored without its %s", async (field) => {

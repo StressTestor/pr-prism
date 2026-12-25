@@ -18,26 +18,31 @@ class EmptyResponseError extends Error {
 
 /**
  * How long to wait when GitHub refused a request over a rate limit; undefined for every other error.
- * A refusal is a 429, a 403 that carries retry-after or names the secondary limit, or HTTP 200 with a GraphQL error
- * of type RATE_LIMITED. For the last one octokit keeps the headers on the error itself.
+ * A refusal is a 429, a 403 that carries retry-after, names the secondary limit or comes with an empty budget, or HTTP
+ * 200 with a GraphQL rate-limit error, for which octokit keeps the headers on the error itself.
  */
 export function rateLimitWaitSeconds(err: any): number | undefined {
   const headers = err.response?.headers ?? err.headers ?? {};
   const retryAfter = parseInt(headers["retry-after"], 10);
+  const budgetIsEmpty = headers["x-ratelimit-remaining"] === "0";
   const refused =
     err.status === 429 ||
-    (err.status === 403 && retryAfter >= 0) ||
+    (err.status === 403 && (retryAfter >= 0 || budgetIsEmpty)) ||
     /secondary rate limit/i.test(err.message || "") ||
-    (Array.isArray(err.errors) && err.errors.some((e: any) => e?.type === "RATE_LIMITED"));
+    (Array.isArray(err.errors) && err.errors.some(isRateLimitError));
   if (!refused) return undefined;
   if (retryAfter >= 0) return retryAfter;
 
   const resetAt = parseInt(headers["x-ratelimit-reset"], 10);
-  if (headers["x-ratelimit-remaining"] === "0" && resetAt > 0) {
+  if (budgetIsEmpty && resetAt > 0) {
     return Math.max(0, Math.ceil(resetAt - Date.now() / 1000)) + 1;
   }
   return 60;
 }
+
+/** GitHub documents RATE_LIMITED and also sends RATE_LIMIT with a code. */
+const isRateLimitError = (e: any) =>
+  e?.type === "RATE_LIMITED" || e?.type === "RATE_LIMIT" || e?.code === "graphql_rate_limit";
 
 export async function withRetryBackoff<T>(
   fn: (attempt: number, retry: RetryInfo) => Promise<T>,

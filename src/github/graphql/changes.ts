@@ -1,6 +1,6 @@
 import type { PRItem } from "../../types.js";
 import { normalizeGraphQLIssue, normalizeGraphQLPR } from "../normalization/items.js";
-import type { GitHubContext } from "../types.js";
+import type { GitHubContext, ListingEnd } from "../types.js";
 import { limitInFlight } from "./in-flight.js";
 import { fetchIssuesGraphQL } from "./issues.js";
 import { AdaptivePageSize, MIN_GRAPHQL_PAGE_SIZE } from "./page-size.js";
@@ -35,6 +35,8 @@ export interface ChangesOptions {
   openPRs: StoredPR[];
   /** Issues whose row has no vector. */
   issuesToRead: StoredItem[];
+  /** The same kind, but closed: not worth asking for until the listing returns them. */
+  delistedIssues: number[];
   onProgress?: (refreshed: number, total: number) => void;
 }
 
@@ -44,11 +46,22 @@ export interface Changes {
   issues: PRItem[];
   /** Open PRs with the updatedAt and head commit they had before. Title, body and diff were not read. */
   unmovedPRs: PRItem[];
-  /** How many items a full listing would return, at most maxItems of each kind. */
+  /** The open PRs above, and as many issues as a full listing would return: which old ones are open was not read. */
   total: number;
+  seen: ScanSeen;
+}
+
+/** What a scan saw of the repo, as far as the next one has to know. */
+export interface ScanSeen {
+  lists: { PRs: ListingEnd; issues: ListingEnd };
   /** updatedAt of the first row of each listing, undefined when it had no row to read. */
   newestPR?: string;
   newestIssue?: string;
+  /** PRs to ask for next time: the open ones, and those GitHub did not find, because they can be back by then. */
+  openPRs: number[];
+  delistedIssues: number[];
+  /** Open PRs that GitHub counts but did not return, as far as nothing explains them. */
+  missingPRs: number;
 }
 
 /**
@@ -58,22 +71,28 @@ export interface Changes {
 export async function fetchChangesGraphQL(unlimited: GitHubContext, opts: ChangesOptions): Promise<Changes> {
   const context = limitInFlight(unlimited, MAX_IN_FLIGHT);
   const [prs, issues] = await Promise.all([readPRs(context, opts), readIssues(context, opts)]);
+  const openPRs = [...prs.inFull, ...prs.unmoved].map((pr) => pr.number);
   return {
     prs: prs.inFull,
     unmovedPRs: prs.unmoved,
     issues: issues.inFull,
-    // At least what was seen open: an item can reopen after the listing was read
-    total:
-      Math.max(prs.inFull.length + prs.unmoved.length, Math.min(prs.total, opts.maxItems)) +
-      Math.max(issues.inFull.length, Math.min(issues.total, opts.maxItems)),
-    newestPR: prs.newest,
-    newestIssue: issues.newest,
+    // At least what was seen open: an issue can reopen after the listing was read
+    total: openPRs.length + Math.max(issues.inFull.length, Math.min(issues.end.totalCount, opts.maxItems)),
+    seen: {
+      lists: { PRs: prs.end, issues: issues.end },
+      newestPR: prs.newest,
+      newestIssue: issues.newest,
+      openPRs: [...openPRs, ...prs.notFound],
+      delistedIssues: issues.delisted,
+      missingPRs: prs.missing,
+    },
   };
 }
 
 async function readPRs(context: GitHubContext, { maxItems, prsSince, openPRs, onProgress }: ChangesOptions) {
   const repoFull = `${context.owner}/${context.repo}`;
-  let total = 0;
+  let end: ListingEnd = { totalCount: 0, complete: true };
+  const notOpen: NotOpen = { closed: [], notFound: [] };
   const isOlder = (pr: StoredPR) => prsSince !== undefined && Date.parse(pr.updatedAt) < Date.parse(prsSince);
   const older = openPRs.filter(isOlder);
 
@@ -81,15 +100,15 @@ async function readPRs(context: GitHubContext, { maxItems, prsSince, openPRs, on
     const listed = await fetchPRsGraphQL(context, {
       since: prsSince,
       maxItems,
-      onTotal: (count) => {
-        total = count;
+      onEnd: (e) => {
+        end = e;
       },
     });
     // Most known PRs from this stretch that the listing did not return are closed now. But a PR can also sit far below
     // the updatedAt it reports, so they are read by id.
     const isListed = new Set(listed.map((pr) => pr.number));
-    const missing = openPRs.filter((pr) => !isOlder(pr) && !isListed.has(pr.number));
-    return { listed, isListed, missing: await readOpen(context, PRS_BY_ID_QUERY, missing) };
+    const unlisted = openPRs.filter((pr) => !isOlder(pr) && !isListed.has(pr.number));
+    return { listed, isListed, unlisted: await readOpen(context, PRS_BY_ID_QUERY, unlisted, notOpen) };
   };
   const [recent, refreshed, withoutVector] = await Promise.all([
     readRecent(),
@@ -97,16 +116,18 @@ async function readPRs(context: GitHubContext, { maxItems, prsSince, openPRs, on
       context,
       PRS_REFRESH_QUERY,
       older.filter((pr) => !pr.readInFull),
+      notOpen,
       onProgress,
     ),
     readOpen(
       context,
       PRS_BY_ID_QUERY,
       older.filter((pr) => pr.readInFull),
+      notOpen,
     ),
   ]);
 
-  const { listed, isListed, missing } = recent;
+  const { listed, isListed, unlisted } = recent;
   const others: Array<[StoredPR, PRItem]> = [];
   const unmoved = new Set<PRItem>();
   const moved: StoredPR[] = [];
@@ -121,32 +142,46 @@ async function readPRs(context: GitHubContext, { maxItems, prsSince, openPRs, on
     unmoved.add(pr);
     others.push([before, pr]);
   }
-  for (const [before, node] of [...missing, ...withoutVector, ...(await readOpen(context, PRS_BY_ID_QUERY, moved))]) {
+  const movedNow = await readOpen(context, PRS_BY_ID_QUERY, moved, notOpen);
+  for (const [before, node] of [...unlisted, ...withoutVector, ...movedNow]) {
     if (isListed.has(before.number)) continue;
     warnIfClosingRefsTruncated(node);
     others.push([before, normalizeGraphQLPR(node, repoFull)]);
   }
 
+  const notFound = notOpen.notFound.map((pr) => pr.number).filter((number) => !isListed.has(number));
+  // GitHub's count is as old as its listing, so a PR that closed after that is still in it
+  const closedSince = notOpen.closed.filter(([, node]) => listed[0] && node.updatedAt > listed[0].updatedAt);
+  const seen = new Set([...isListed, ...[...others, ...closedSince].map(([before]) => before.number)]);
+  // Over maxItems the count says nothing about the PRs in range: older ones come into it unseen
+  const missing = end.totalCount > maxItems ? notFound.length : end.totalCount - seen.size;
+
   const below = placeBelow(listed, others, maxItems);
   return {
     inFull: [...listed, ...below.filter((pr) => !unmoved.has(pr))],
     unmoved: below.filter((pr) => unmoved.has(pr)),
-    total,
+    notFound,
+    missing,
+    end,
     newest: listed[0]?.updatedAt,
   };
 }
 
-async function readIssues(context: GitHubContext, { maxItems, issuesSince, issuesToRead }: ChangesOptions) {
-  let total = 0;
+async function readIssues(
+  context: GitHubContext,
+  { maxItems, issuesSince, issuesToRead, delistedIssues }: ChangesOptions,
+) {
+  let end: ListingEnd = { totalCount: 0, complete: true };
+  const notOpen: NotOpen = { closed: [], notFound: [] };
   const [listed, withoutVector] = await Promise.all([
     fetchIssuesGraphQL(context, {
       since: issuesSince,
       maxItems,
-      onTotal: (count) => {
-        total = count;
+      onEnd: (e) => {
+        end = e;
       },
     }),
-    readOpen(context, ISSUES_BY_ID_QUERY, issuesToRead),
+    readOpen(context, ISSUES_BY_ID_QUERY, issuesToRead, notOpen),
   ]);
 
   const isListed = new Set(listed.map((issue) => issue.number));
@@ -158,7 +193,8 @@ async function readIssues(context: GitHubContext, { maxItems, issuesSince, issue
     ]);
   return {
     inFull: [...listed, ...placeBelow(listed, others, maxItems)],
-    total,
+    delisted: [...delistedIssues, ...notOpen.closed.map(([issue]) => issue.number)].filter((n) => !isListed.has(n)),
+    end,
     newest: listed[0]?.updatedAt,
   };
 }
@@ -174,11 +210,18 @@ function placeBelow(listed: PRItem[], others: Array<[StoredItem, PRItem]>, maxIt
     .map(([, item]) => item);
 }
 
+/** Stored items that did not come back as open. Not found is no answer to rely on: the item can be back next time. */
+interface NotOpen {
+  closed: Array<[StoredItem, any]>;
+  notFound: StoredItem[];
+}
+
 /** Reads stored items by node id, a few requests side by side, and returns those that are still open. */
 async function readOpen<T extends StoredItem>(
   context: GitHubContext,
   query: string,
   items: T[],
+  notOpen: NotOpen,
   onProgress?: (done: number, total: number) => void,
 ): Promise<Array<[T, any]>> {
   const left = [...items];
@@ -205,8 +248,10 @@ async function readOpen<T extends StoredItem>(
       });
       batchSize.recordSuccess();
       batch.forEach((item, i) => {
+        if (!nodes[i]) notOpen.notFound.push(item);
         // The number is checked because an issue can move to another repository
-        if (nodes[i]?.state === "OPEN" && nodes[i].number === item.number) open.push([item, nodes[i]]);
+        else if (nodes[i].state === "OPEN" && nodes[i].number === item.number) open.push([item, nodes[i]]);
+        else notOpen.closed.push([item, nodes[i]]);
       });
       done += batch.length;
       onProgress?.(done, items.length);

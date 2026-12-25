@@ -11,13 +11,14 @@ import {
   type ProviderConfig,
   prepareEmbeddingText,
 } from "./embeddings.js";
-import type { Changes } from "./github/graphql/index.js";
+import type { Changes, ScanSeen } from "./github/graphql/index.js";
+import type { ListingEnd } from "./github/types.js";
 import { GitHubClient } from "./github.js";
 import { applyLabelActions, ensureLabelsExist, type LabelAction } from "./labels.js";
 import { type ItemMetadata, itemMetadata, preserveItemMetadata, refreshedMetadata } from "./metadata.js";
 import { classifyClusterRelation } from "./relations.js";
 import { escapeTableCell, sanitizeTitle } from "./sanitize.js";
-import { dropScanRecord, planScan, saveScanRecord } from "./scan-record.js";
+import { dropScanRecord, planScan, saveScanRecord, seenInFull } from "./scan-record.js";
 import { buildScorerContext, rankPRs } from "./scorer.js";
 import { cosineSimilarity, isZeroVector } from "./similarity.js";
 import { STORED_BODY_SNIPPET_MAX_CHARS, VECTOR_GEOMETRY_VERSION, VectorStore } from "./store.js";
@@ -133,9 +134,11 @@ export async function runScan(
   // Only a scan of everything that is open can build on the last one and be built on
   const isDefaultScan = !opts.useRest && !since && stateArg === "open";
   const plan = isDefaultScan ? planScan(store, repoFull, config.max_prs, opts.full) : undefined;
+  const storedAtStart = store.getUpdateTimes(repoFull);
 
   const allItems: PRItem[] = [];
   let changes: Changes | undefined;
+  let seen: ScanSeen | undefined;
 
   if (opts.useRest) {
     // REST fallback — no deep scan signals
@@ -173,10 +176,15 @@ export async function runScan(
       `Read ${changes.prs.length} PRs and ${changes.issues.length} issues in full, refreshed ${changes.unmovedPRs.length} other open PRs`,
     );
     allItems.push(...changes.prs, ...changes.issues);
+    seen = changes.seen;
   } else {
     // GraphQL — gets CI, reviews, test files inline
     if (plan) ora().info(`Full pass: ${plan.fullPassBecause}`);
     for (const state of states) {
+      const lists: Record<"PRs" | "issues", ListingEnd> = {
+        PRs: { totalCount: 0, complete: true },
+        issues: { totalCount: 0, complete: true },
+      };
       const spinner = ora(`Fetching ${state} PRs from ${repoFull} (GraphQL)...`).start();
       const prs = await github.fetchPRsGraphQL({
         since,
@@ -184,6 +192,9 @@ export async function runScan(
         maxItems: config.max_prs,
         onProgress: (fetched, total) => {
           spinner.text = `Fetching ${state} PRs... ${fetched}/${total}`;
+        },
+        onEnd: (end) => {
+          lists.PRs = end;
         },
       });
       spinner.succeed(`Fetched ${prs.length} ${state} PRs (with CI, reviews, tests)`);
@@ -196,10 +207,14 @@ export async function runScan(
         onProgress: (fetched, total) => {
           issueSpinner.text = `Fetching ${state} issues... ${fetched}/${total}`;
         },
+        onEnd: (end) => {
+          lists.issues = end;
+        },
       });
       issueSpinner.succeed(`Fetched ${issues.length} ${state} issues`);
 
       allItems.push(...prs, ...issues);
+      seen = seenInFull(prs, issues, lists, config.max_prs);
     }
   }
 
@@ -333,6 +348,10 @@ export async function runScan(
       if (isZero) zeroVectors++;
 
       const existing = store.getByNumber(repoFull, item.number);
+      // Keep a newer version that another scan stored since this one started. A row that was newer from the start is
+      // replaced: the time went back on GitHub, and the item would count as changed in every scan.
+      const storedAt = existing?.updatedAt;
+      if (storedAt && storedAt > item.updatedAt && storedAt !== storedAtStart.get(item.number)) continue;
       const metadata = preserveItemMetadata(itemMetadata(item), existing?.metadata);
 
       const storeItem: StoreItem = {
@@ -358,27 +377,14 @@ export async function runScan(
   }
 
   store.setMeta("last_embed_date", new Date().toISOString());
-  if (plan) {
-    const prs = changes ? [...changes.prs, ...changes.unmovedPRs] : allItems.filter((item) => item.type === "pr");
-    saveScanRecord(
-      store,
-      repoFull,
-      {
-        maxItems: config.max_prs,
-        openPRs: prs.map((pr) => pr.number),
-        issuesRead: allItems.filter((item) => item.type === "issue").map((issue) => issue.number),
-        newestPR: changes ? changes.newestPR : prs[0]?.updatedAt,
-        newestIssue: changes ? changes.newestIssue : allItems.find((item) => item.type === "issue")?.updatedAt,
-      },
-      plan.record,
-    );
-  }
+  const gap = plan && seen && saveScanRecord(store, repoFull, config.max_prs, seen, plan.record);
 
   let embedMsg = `Embedded ${newItems.length} new items (${skipped} unchanged, ${total} total)`;
   if (zeroVectors > 0) {
     embedMsg += chalk.yellow(` (${zeroVectors} failed with zero vectors — excluded from clustering)`);
   }
   embedSpinner.succeed(embedMsg);
+  if (gap) ora().warn(`${gap}, so the next scan reads everything again`);
 
   const stats = store.getStats(repoFull);
 

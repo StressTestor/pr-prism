@@ -67,15 +67,20 @@ describe("GitHub refusals over a rate limit", () => {
     expect(reasons).toEqual([undefined, "rate-limit"]);
   });
 
-  it("waits until the reset time when the hourly budget is used up", async () => {
+  it.each([
+    ["200, RATE_LIMITED", 200, { errors: [{ type: "RATE_LIMITED", message: "API rate limit exceeded for user." }] }],
+    ["200, RATE_LIMIT", 200, { errors: [{ type: "RATE_LIMIT", message: "API rate limit already exceeded." }] }],
+    [
+      "200, only a code",
+      200,
+      { errors: [{ code: "graphql_rate_limit", message: "API rate limit already exceeded." }] },
+    ],
+    ["403", 403, { message: "API rate limit exceeded for user ID 1." }],
+  ])("waits until the reset time when the hourly budget is used up (%s)", async (_name, status, body) => {
     vi.useFakeTimers({ now: new Date("2026-12-24T18:00:00Z"), toFake: ["Date"] });
     const reset = String(Date.parse("2026-12-24T18:20:00Z") / 1000);
     const { send } = graphqlAnswering(
-      {
-        status: 200,
-        body: { errors: [{ type: "RATE_LIMITED", message: "API rate limit exceeded for user." }] },
-        headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": reset },
-      },
+      { status, body, headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": reset } },
       OK,
     );
     const sleep = vi.fn(async () => {});

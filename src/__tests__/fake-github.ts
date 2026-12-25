@@ -64,7 +64,7 @@ function project(value: any, fields: Fields | null): any {
   );
 }
 
-const json = (body: unknown, status = 200, headers: Record<string, string> = {}) =>
+export const json = (body: unknown, status = 200, headers: Record<string, string> = {}) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", ...headers } });
 
 /** What fetch throws when the other side closes the connection. */
@@ -100,7 +100,7 @@ export class FakeGitHub {
   /** GitHub's clock. Independent of the local one on purpose. */
   now = Date.parse("2026-06-01T00:00:00Z");
   /** Runs before each answer; a returned response (or a throw) replaces it. `count` starts at 1. */
-  intercept?: (request: FakeRequest, count: number) => unknown;
+  intercept?: (request: FakeRequest, count: number, answer: () => Response) => unknown;
   private lastNumber = 0;
 
   stamp(): string {
@@ -187,7 +187,7 @@ export class FakeGitHub {
       this.requests.push(request);
       // a turn of the event loop, so requests that are sent together really overlap
       await new Promise((resolve) => setImmediate(resolve));
-      const replaced = this.intercept?.(request, this.requests.length);
+      const replaced = await this.intercept?.(request, this.requests.length, answer);
       return replaced instanceof Response ? replaced : answer();
     } finally {
       this.inFlight--;

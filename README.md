@@ -109,16 +109,20 @@ the first `prism scan` reads every open PR and issue. the next one reads what wa
 it reads everything again, and says why, when:
 
 - there's no finished scan to build on, or the last one used `--rest`
+- github left something out last time: a list broke off, or open PRs were missing
 - `max_prs` changed
-- the last full pass is over 7 days old
+- the last full pass is over 6.5 days old, so a weekly job always gets one
 - you run `prism scan --full`
 
 with `--since`, `--state` or `--rest` it reads the whole range you asked for every time.
 
+`prism triage` scans the same way. to force a full pass there, run `prism scan --full` first. the github action starts with an empty database and reads everything, unless you keep its `data` folder between runs. drop that folder to force a full pass.
+
 some things wait for the next full pass:
 
 - an issue nobody touched isn't read again, so a label renamed or deleted for the whole repo (or an author who changed their login) stays old on that row
-- with more open items than `max_prs`, older ones that come into range when others close
+- with more open items than `max_prs`, older ones that come into range when others close. issues among them are already in the `skipped` count
+- items that github hid for a while (a flagged account, say) and shows again with their old update time
 - diff size and test files of a PR when only its base branch moved
 
 if github refuses with a rate limit, the scan waits as long as it's told and goes on one request at a time. nothing in your database changes until everything is fetched.
@@ -425,7 +429,7 @@ ctx.store.close();
 
 - first scan of ~3500 PRs via GraphQL: ~3 min (pagination + author history)
 - embedding ~10000 items with nomic-embed-text locally: ~13 min on M1 Air (was ~47 min with qwen3)
-- after that it's incremental: 3635 PRs + 5000 issues took 6 to 7 min to read in full, and 28 s on the next scan
+- after that it's incremental: 3635 PRs + 5000 issues took ~6 min to read in full, and 28 s on the next scan
 - switching providers: `prism re-embed` or `prism reset`
 - sqlite-vec pinned at 0.1.7-alpha.2 (alpha but stable in our testing)
 

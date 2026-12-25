@@ -441,6 +441,15 @@ export class VectorStore {
     return map;
   }
 
+  /** updatedAt of every row by item number. */
+  getUpdateTimes(repo: string): Map<number, string> {
+    const rows = this.db.prepare("SELECT number, updated_at FROM items WHERE repo = ?").all(repo) as Array<{
+      number: number;
+      updated_at: string;
+    }>;
+    return new Map(rows.map((row) => [row.number, row.updated_at]));
+  }
+
   /** Rows without a vector, for example after a killed scan or a half finished re-embed. */
   getIdsWithoutEmbedding(repo: string): string[] {
     const rows = this.db
