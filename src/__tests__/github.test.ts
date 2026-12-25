@@ -125,6 +125,22 @@ describe("GitHubClient write gate", () => {
     expect(oct.issues.addLabels).not.toHaveBeenCalled();
     expect(oct.issues.removeLabel).not.toHaveBeenCalled();
   });
+
+  it("applyLabel never sends an empty list, which github takes as remove all labels", async () => {
+    const client = new GitHubClient("t", "o", "r", createWriteGate("apply"));
+    const oct = fakeOctokit();
+    (client as unknown as { octokit: unknown }).octokit = oct;
+
+    await client.applyLabel(5, []);
+
+    expect(oct.issues.addLabels).not.toHaveBeenCalled();
+  });
+
+  it("a dry-run gate journals every label of a combined request", async () => {
+    const gate = createWriteGate("dry-run");
+    await new GitHubClient("t", "o", "r", gate).applyLabel(5, ["duplicate", "top-pick"]);
+    expect(gate.journal).toEqual([{ kind: "label", target: "#5 +duplicate +top-pick" }]);
+  });
 });
 
 describe("restPRState (REST merged detection)", () => {

@@ -12,6 +12,7 @@ import {
   fetchDiff,
   fetchFileContent,
   fetchIssues,
+  fetchItemsWithLabel,
   fetchPRs,
   fetchReviewCount,
   getAuthorMergeCount,
@@ -126,7 +127,11 @@ export class GitHubClient {
     return fetchCIStatus(this.context, prNumber);
   }
 
-  async applyLabel(number: number, label: string): Promise<void> {
+  fetchItemsWithLabel(label: string, wanted: ReadonlySet<number>): AsyncGenerator<number> {
+    return fetchItemsWithLabel(this.context, label, wanted);
+  }
+
+  async applyLabel(number: number, label: string | string[]): Promise<void> {
     return applyLabel(this.writeContext, number, label);
   }
 
