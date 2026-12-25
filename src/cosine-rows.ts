@@ -39,7 +39,10 @@ function loadKernel(): Kernel | null {
   }
 }
 
-/** False when the memory can't grow to `bytes`: past WebAssembly's 4 GB, or the system has no more. */
+/**
+ * False when the memory can't grow to `bytes`: past WebAssembly's 4 GB, or no address space left. It says nothing about
+ * free physical memory.
+ */
 function reserve(memory: WebAssembly.Memory, bytes: number): boolean {
   const missing = Math.ceil(bytes / WASM_PAGE) - memory.buffer.byteLength / WASM_PAGE;
   try {
