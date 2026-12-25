@@ -21,6 +21,11 @@ export function coverageManifest(files: Evidence["files"]) {
     sourceHash: hash(f.source ?? null),
   }));
 }
+// How a "Source unavailable" limitation ends when GitHub or the connection failed and the file itself may be fine.
+// The JSON messages are those of an answer that was cut off or replaced by an error page.
+const READ_FAULT =
+  /(: (GitHub read failed \((404|408|5\d\d)\); inventory is incomplete|fetch failed|terminated|The operation was aborted due to timeout|Unexpected end of JSON input)| JSON at position \d+( \(line \d+ column \d+\))?| is not valid JSON)$/;
+export const hasUnreadFile = (e: Evidence): boolean => e.limitations.some((limitation) => READ_FAULT.test(limitation));
 export function coverageProblems(e: Evidence): string[] {
   const problems = [...e.limitations];
   if (e.kind === "issue") return problems;

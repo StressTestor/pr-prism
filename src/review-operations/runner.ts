@@ -14,8 +14,17 @@ import {
   type State,
   validateResult,
 } from "./contracts.js";
-import { coverageManifest, coverageProblems } from "./integrity.js";
-import { type Job, LeaseLostError, type OperationsStore } from "./store.js";
+import { coverageManifest, coverageProblems, hasUnreadFile } from "./integrity.js";
+import { type Job, LeaseLostError, type OperationsStore, PROVIDER_REFUSAL } from "./store.js";
+
+// How long a failed review, or a file that stays unreadable, waits for the next try.
+const RETRY_AFTER = 6 * 3600000;
+// Carries the time of the last new try over to a new collection, for as long as a file stays unreadable.
+function keepReread(fresh: Evidence, before: Evidence): Evidence {
+  const rereadAt = before.health?.rereadAt;
+  if (!rereadAt || !(fresh.inventoryOnly || hasUnreadFile(fresh))) return fresh;
+  return { ...fresh, health: { remaining: null, reset: null, ...fresh.health, rereadAt } };
+}
 
 export async function reconcile(store: OperationsStore, source: Source, repo: string, kind: Kind, now = Date.now()) {
   const started = new Date(now).toISOString();
@@ -37,7 +46,7 @@ export async function reconcile(store: OperationsStore, source: Source, repo: st
     const previousEvidence: Evidence | undefined = row && JSON.parse(row.evidence);
     if (e.inventoryOnly && e.health?.metadataHash && previousEvidence?.health?.metadataHash === e.health.metadataHash)
       return;
-    observe(e);
+    observe(previousEvidence ? keepReread(e, previousEvidence) : e);
   };
   let probeAfter: number = previous?.probeAfter ?? 0;
   const probe = async () => {
@@ -57,13 +66,17 @@ export async function reconcile(store: OperationsStore, source: Source, repo: st
     ];
     // Bound mutable verification work; durable rotation prevents starving higher item numbers.
     for (const job of rotation.slice(0, 100)) {
-      const e = JSON.parse(job.evidence) as Evidence;
-      if (await source.probe(e)) {
+      let e = JSON.parse(job.evidence) as Evidence;
+      // A file that could not be read may be readable now without any change on GitHub.
+      const last = e.health?.rereadAt;
+      const reread = hasUnreadFile(e) && (!last || now - Date.parse(last) >= RETRY_AFTER);
+      if (reread) e = { ...e, health: { remaining: null, reset: null, ...e.health, rereadAt: started } };
+      if (reread || (await source.probe(e))) {
         // Retain immutable history, but never count an uninspected changed conversation as current.
         if (source.metadata) {
           const fresh = await source.metadata(repo, kind, job.number);
-          observe(fresh);
-        } else observe(await source.get(repo, kind, job.number));
+          observe(keepReread(fresh, e));
+        } else observe(keepReread(await source.get(repo, kind, job.number), e));
       }
       probeAfter = job.number;
     }
@@ -202,6 +215,7 @@ export async function runOperations(opts: {
   store.startRun(runId, budget);
   store.db.prepare("INSERT OR IGNORE INTO v5_run_scope VALUES(?,?,?)").run(runId, repo, kind);
   store.recover(repo, kind);
+  store.retryFailed(repo, kind, Date.now() - RETRY_AFTER);
   const budgetLeft = () =>
     (store.db.prepare("SELECT budget-spent n FROM v5_runs WHERE id=?").get(runId) as { n: number }).n > 0;
   // Item numbers no worker should claim again during this run (transient failure or stale evidence).
@@ -223,21 +237,27 @@ export async function runOperations(opts: {
   }
   // Set on a GitHub cooldown: every evidence read would fail until it ends, so stop claiming.
   let githubCooldown = false;
+  // Only the first item of a run has a rate-limit window to itself, and while a cooldown is still running none has.
+  const coolingDown = (store.syncState(repo, kind)?.retryAt ?? 0) > Date.now();
+  let firstItem: number | undefined;
   const worker = async (account: Account) => {
     const owner = randomUUID();
     let leaseLost = false;
     while (!leaseLost && !githubCooldown && !signal?.aborted && budgetLeft()) {
       const job = store.claim(repo, kind, owner, [...excluded]);
       if (!job) break;
+      firstItem ??= job.number;
+      const ownWindow = job.number === firstItem && !coolingDown;
       const heartbeat = setInterval(() => store.heartbeat(owner), 10000);
       let attempt: string | undefined;
+      let finished = 0;
       try {
         const evidence: Evidence = JSON.parse(job.evidence);
         if (evidence.inventoryOnly) {
           const fresh = await source.get(repo, kind, job.number);
           if (fresh.inventoryOnly) throw new Error("Full evidence required");
           store.ownedSet(job.id, owner, "stale", "hydrated");
-          store.put(fresh);
+          store.put(keepReread(fresh, evidence));
           continue;
         }
         if (coverageProblems(evidence).length) {
@@ -283,6 +303,7 @@ export async function runOperations(opts: {
           const parsed = validateResult(result.value, batch);
           store.finish(attempt, "completed", parsed, result.latencyMs, result.spend, owner);
           attempt = undefined;
+          finished++;
           store.db.prepare("DELETE FROM v5_leases WHERE owner=?").run(owner);
         }
         if (!stopped) {
@@ -360,16 +381,27 @@ export async function runOperations(opts: {
         else if (signal?.aborted) next = ["paused", "cancelled"];
         else if (retryAt) {
           githubCooldown = true;
-          next = ["partial", "github_cooldown"];
+          // An item that used up a window of its own waits for the others from now on. After any further try without a
+          // finished batch it rests like a failed one, or it would use up the rest of every window.
+          const tooLarge = job.reason === "github_window_exceeded";
+          next = [
+            tooLarge && !finished && !coolingDown ? "failed" : "partial",
+            tooLarge || ownWindow ? "github_window_exceeded" : "github_cooldown",
+          ];
         } else if (transientFailure(error, Boolean(attempt)))
           next =
             attempt && store.paidFailures(job.id) >= MAX_TRANSIENT_FAILURES
               ? ["failed", "retry_limit"]
               : ["partial", "transient_failure"];
-        else next = ["failed", attempt ? "provider_or_schema_failure" : "remote_or_export_failure"];
+        else if (!attempt) next = ["failed", "remote_or_export_failure"];
+        else {
+          const refused = error instanceof Error && new RegExp(`^${PROVIDER_REFUSAL}\\b`).test(error.message);
+          next = ["failed", refused ? "provider_refused" : "provider_or_schema_failure"];
+        }
         excluded.add(job.number);
         store.ownedSet(job.id, owner, ...next);
-        break;
+        // An item that fails again when it is retried must not keep the queue behind it waiting in every run.
+        if (job.reason !== "retry_after_failure" || next[1] !== "remote_or_export_failure") break;
       } finally {
         clearInterval(heartbeat);
         if (store.release(job.id, owner)) leaseLost = true;

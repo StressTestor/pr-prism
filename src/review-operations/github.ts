@@ -29,9 +29,6 @@ function dropVolatileFields(value: any): any {
   return value;
 }
 
-// How a "Source unavailable" limitation ends when GitHub or the connection failed and the file itself may be fine.
-const READ_FAULT =
-  /: (GitHub read failed \(5\d\d\); inventory is incomplete|fetch failed|terminated|The operation was aborted due to timeout)$/;
 // A 403 can be a rate limit or a refusal. Secondary limits may carry neither header and only say so in the body.
 async function isRateLimit(response: Response): Promise<boolean> {
   return (
@@ -303,8 +300,6 @@ export class OperationsGitHub implements Source {
   }
   async probe(evidence: Evidence): Promise<boolean> {
     if (!evidence.health?.probes?.length) return true;
-    // Such a review can become complete without any change on GitHub, so its evidence is collected again.
-    if (evidence.limitations.some((limitation) => READ_FAULT.test(limitation))) return true;
     for (const previous of evidence.health.probes) {
       if (!new URL(previous.route, this.api).pathname.startsWith(`${this.root(evidence.repo)}/`))
         throw new Error("Invalid probe scope");

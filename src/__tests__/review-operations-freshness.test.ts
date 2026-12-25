@@ -1,11 +1,11 @@
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { type Account, type Evidence, fingerprint, type Kind } from "../review-operations/contracts.js";
 import { OperationsGitHub } from "../review-operations/github.js";
-import { blobHash, coverageProblems } from "../review-operations/integrity.js";
+import { blobHash, coverageProblems, hasUnreadFile } from "../review-operations/integrity.js";
 import { reconcile, runOperations } from "../review-operations/runner.js";
 import { OperationsStore } from "../review-operations/store.js";
 
@@ -15,6 +15,7 @@ const today = new Date().toISOString();
 const sha = (text: string) => createHash("sha1").update(text).digest("hex");
 const cleanups: (() => void)[] = [];
 afterEach(() => {
+  vi.useRealTimers();
   for (const cleanup of cleanups.splice(0)) cleanup();
 });
 
@@ -211,19 +212,21 @@ function operations(client: () => OperationsGitHub, kind: Kind = "pr", workers =
     model,
     // Finished reviews are probed at most every five minutes, so each run starts six minutes after the last one.
     reconcile: (run: number) => reconcile(store, client(), repo, kind, start + run * 6 * 60000),
-    review: (run: number) =>
-      runOperations({
-        store,
-        source: client(),
-        model,
-        accounts,
-        repo,
-        kind,
-        runId: `run ${run}`,
-        budget: 20,
-        output: join(dir, "drafts"),
-      }),
+    review: (run: number, { output = join(dir, "drafts"), budget = 40 } = {}) =>
+      runOperations({ store, source: client(), model, accounts, repo, kind, runId: `run ${run}`, budget, output }),
     counts: () => store.snapshot(repo, kind).counts,
+    // Moves the clock for leases, stored events and cooldowns too. Timers stay real.
+    atHour: (hours: number) => vi.setSystemTime(start + hours * 3600000),
+    states: () =>
+      store
+        .jobs(repo, kind)
+        .filter((j) => j.state !== "stale")
+        .map((j) => `#${j.number} ${[j.state, j.reason].filter(Boolean).join("/")}`),
+    // An existing file in place of the output folder, so nothing can be written there.
+    unwritable: () => {
+      writeFileSync(join(dir, "file"), "");
+      return join(dir, "file");
+    },
   };
 }
 
@@ -395,7 +398,28 @@ const noAccess = () => answer({ message: "Resource not accessible" }, 403, { "x-
 
 describe("A file that could not be read", () => {
   it.each([
+    [true, "GitHub read failed (404); inventory is incomplete"],
+    [true, "GitHub read failed (408); inventory is incomplete"],
+    [true, "GitHub read failed (502); inventory is incomplete"],
+    [true, "fetch failed"],
+    [true, "terminated"],
+    [true, "The operation was aborted due to timeout"],
+    [true, "Unexpected end of JSON input"],
+    [true, "Unterminated string in JSON at position 11 (line 1 column 12)"],
+    [true, `Unexpected token '<', "<a b: c"... is not valid JSON`],
+    [false, "GitHub read failed (403); inventory is incomplete"],
+    [false, "GitHub read failed (401); inventory is incomplete"],
+    [false, "Base blob checksum mismatch"],
+  ])("may be readable later (%s): %s", (expected, message) => {
+    const limitations = [`Source unavailable for docs: JSON notes.md: ${message}`];
+    expect(hasUnreadFile({ limitations } as unknown as Evidence)).toBe(expected);
+  });
+  it.each([
     ["a server error", () => answer({}, 502)],
+    ["a 404", () => answer({}, 404)],
+    ["a 408", () => answer({}, 408)],
+    ["an answer that was cut off", () => new Response('{"sha":"abc')],
+    ["a page instead of an answer", () => new Response("<html>unicorn</html>")],
     ["a dropped connection", () => new TypeError("fetch failed")],
     ["a connection dropped inside a response", () => new TypeError("terminated")],
     ["a timeout", () => new DOMException("The operation was aborted due to timeout", "TimeoutError")],
@@ -412,23 +436,68 @@ describe("A file that could not be read", () => {
     await review(1);
     expect(counts()).toEqual({ completed_current: 1 });
   });
-  it("costs one read per run and no model call while GitHub keeps failing, and other PRs are reviewed", async () => {
+  it("is read again every six hours while it stays unreadable, without a model call, and other PRs are reviewed", async () => {
     const { world, client } = github();
     const { model, reconcile, review, counts } = operations(client);
     world.others = [11, 12];
     let reads = 0;
-    world.fault = (route) => {
-      if (route !== newFile) return undefined;
-      reads++;
-      return answer({}, 502);
-    };
-    for (const run of [0, 1, 2]) {
+    // Another fault each time, so the text in the evidence and its fingerprint change as well.
+    const faults = [() => answer({}, 502), () => new TypeError("fetch failed"), () => new Response('{"sha":"abc')];
+    world.fault = (route) => (route === newFile ? faults[reads++ % 3]() : undefined);
+    // Runs are six minutes apart: the first new try comes at once, and the next one 60 runs after that.
+    for (const [run, expected] of [
+      [0, 1],
+      [1, 2],
+      [2, 2],
+      [60, 2],
+      [61, 3],
+      [62, 3],
+      [121, 4],
+    ]) {
       await reconcile(run);
       await review(run);
+      expect([run, reads]).toEqual([run, expected]);
       expect(counts()).toEqual({ partial: 1, completed_current: 2 });
-      expect(reads).toBe(run + 1);
     }
     expect(new Set(model.mock.calls.map(([, evidence]) => evidence.number))).toEqual(new Set([11, 12]));
+  });
+  it("starts over with an immediate try after it was readable in between", async () => {
+    const { world, client } = github();
+    const { reconcile, review, counts } = operations(client);
+    const unreadable = (route: string) => (route === newFile ? answer({}, 502) : undefined);
+    const readable = () => undefined;
+    world.fault = unreadable;
+    await reconcile(0);
+    await review(0);
+    world.fault = readable;
+    await reconcile(1);
+    await review(1);
+    expect(counts()).toEqual({ completed_current: 1 });
+    world.comments.push(comment(3));
+    world.fault = unreadable;
+    await reconcile(2);
+    await review(2);
+    expect(counts()).toEqual({ partial: 1 });
+    world.fault = readable;
+    await reconcile(3);
+    await review(3);
+    expect(counts()).toEqual({ completed_current: 1 });
+  });
+  it("does not cost finished batches when it fails in the middle of a review", async () => {
+    const { world, client } = github();
+    const { model, reconcile, review, counts } = operations(client);
+    await reconcile(0);
+    await review(0, { budget: 1 });
+    // The next run starts with an empty cache, so its first check reads the file again.
+    world.fault = (route) => (route === newFile ? answer({}, 404) : undefined);
+    await reconcile(1);
+    await review(1);
+    expect(counts()).toEqual({ pending: 1 });
+    world.fault = () => undefined;
+    await reconcile(2);
+    await review(2);
+    expect(counts()).toEqual({ completed_current: 1 });
+    expect(model).toHaveBeenCalledTimes(2);
   });
   it.each<Change>([
     ["is binary", (w) => Object.assign(w.files[0], { after: "a\0b" })],
@@ -446,12 +515,6 @@ describe("A file that could not be read", () => {
       "is in a truncated folder listing",
       (w) => {
         w.fault = (route) => (route.startsWith("git/trees/") ? answer({ tree: [], truncated: true }) : undefined);
-      },
-    ],
-    [
-      "does not exist on GitHub",
-      (w) => {
-        w.fault = (route) => (route === newFile ? answer({}, 404) : undefined);
       },
     ],
     [
@@ -487,7 +550,255 @@ describe("A file that could not be read", () => {
   });
 });
 
+describe("A failed review", () => {
+  it.each<[string, (w: World, calls: () => number) => void]>([
+    [
+      "a GitHub token that expired between two model calls",
+      (w, calls) => {
+        w.fault = () => (calls() ? answer({ message: "Bad credentials" }, 401) : undefined);
+      },
+    ],
+    [
+      "a comparison that was not found",
+      (w) => {
+        w.fault = (route) => (route.startsWith("compare/") ? answer({}, 404) : undefined);
+      },
+    ],
+  ])("gets another chance after six hours: %s", async (_name, breakGitHub) => {
+    const { world, client } = github();
+    const { model, reconcile, review, states, atHour } = operations(client);
+    breakGitHub(world, () => model.mock.calls.length);
+    await reconcile(0);
+    await review(0);
+    expect(states()).toEqual(["#1 failed/remote_or_export_failure"]);
+    world.fault = () => undefined;
+    atHour(5.9);
+    await review(1);
+    expect(states()).toEqual(["#1 failed/remote_or_export_failure"]);
+    atHour(6.1);
+    await review(2);
+    expect(states()).toEqual(["#1 completed_current"]);
+    // One call for each of the two batches: the one finished before the failure is not paid again.
+    expect(model).toHaveBeenCalledTimes(2);
+  });
+  it("gets another chance after six hours: an output folder that could not be written", async () => {
+    const { client } = github();
+    const { model, reconcile, review, states, atHour, unwritable } = operations(client);
+    await reconcile(0);
+    await review(0, { output: unwritable() });
+    expect(states()).toEqual(["#1 failed/remote_or_export_failure"]);
+    atHour(6.1);
+    await review(1);
+    expect(states()).toEqual(["#1 completed_current"]);
+    expect(model).toHaveBeenCalledTimes(2);
+  });
+  it.each([401, 402, 403])("gets another chance after six hours: provider HTTP %i", async (status) => {
+    const { client } = github();
+    const { model, reconcile, review, states, atHour } = operations(client);
+    model.mockRejectedValueOnce(new Error(`Provider HTTP ${status}`));
+    await reconcile(0);
+    await review(0);
+    expect(states()).toEqual(["#1 failed/provider_refused"]);
+    atHour(5.9);
+    await review(1);
+    expect(model).toHaveBeenCalledTimes(1);
+    atHour(6.1);
+    await review(2);
+    expect(states()).toEqual(["#1 completed_current"]);
+    expect(model).toHaveBeenCalledTimes(3);
+  });
+  it("stays failed after invalid model output", async () => {
+    const { client } = github();
+    const { model, reconcile, review, states, atHour } = operations(client);
+    model.mockResolvedValueOnce({ value: { merge: true } } as any);
+    await reconcile(0);
+    await review(0);
+    atHour(48);
+    await review(1);
+    expect(states()).toEqual(["#1 failed/provider_or_schema_failure"]);
+    expect(model).toHaveBeenCalledTimes(1);
+  });
+  it("stays failed after the retry limit", async () => {
+    const { client } = github();
+    const { model, reconcile, review, states, atHour } = operations(client);
+    model.mockRejectedValue(new Error("Provider HTTP 503"));
+    await reconcile(0);
+    for (const run of [0, 1, 2]) await review(run);
+    atHour(48);
+    await review(3);
+    expect(states()).toEqual(["#1 failed/retry_limit"]);
+    expect(model).toHaveBeenCalledTimes(3);
+  });
+  it("is not completed for evidence that changed in the meantime", async () => {
+    const { world, client } = github();
+    const { store, model, reconcile, review, states, atHour, unwritable } = operations(client);
+    await reconcile(0);
+    await review(0, { output: unwritable() }); // Every batch is paid and only the export failed.
+    const reviewed = store.jobs(repo, "pr").find((j) => j.state === "failed")!;
+    model.mockClear();
+    world.comments[0].body = "edited";
+    atHour(6.1);
+    await review(1); // Without a scan before it, so only the runner's own check can notice the edit.
+    expect(store.jobs(repo, "pr").find((j) => j.id === reviewed.id)?.state).toBe("stale");
+    expect(states()).toEqual(["#1 pending"]);
+    expect(model).not.toHaveBeenCalled();
+  });
+  it("does not block the PRs behind it when it fails every time", async () => {
+    const { world, client } = github();
+    const { reconcile, review, states, atHour } = operations(client);
+    world.others = [11, 12];
+    const comparison = `compare/${world.pull.base.sha}...${world.pull.head.sha}`;
+    world.fault = (route) => (route === comparison ? answer({}, 404) : undefined);
+    await reconcile(0);
+    await review(0);
+    expect(states()).toEqual(["#1 failed/remote_or_export_failure", "#11 pending", "#12 pending"]);
+    atHour(24);
+    await review(1);
+    expect(states()).toEqual(["#1 failed/remote_or_export_failure", "#11 completed_current", "#12 completed_current"]);
+  });
+  it("costs one attempt per run while the provider keeps refusing", async () => {
+    const { world, client } = github();
+    const { model, reconcile, review, states, atHour } = operations(client);
+    world.others = [11, 12];
+    model.mockRejectedValue(new Error("Provider HTTP 402"));
+    await reconcile(0);
+    for (const run of [0, 1, 2]) {
+      atHour(run * 7);
+      await review(run);
+      expect(model).toHaveBeenCalledTimes(run + 1);
+    }
+    expect(states()).toEqual(["#1 failed/provider_refused", "#11 pending", "#12 pending"]);
+  });
+  it("does not reach the retry limit through refusals", async () => {
+    const { client } = github();
+    const { model, reconcile, review, states, atHour } = operations(client);
+    await reconcile(0);
+    model.mockRejectedValue(new Error("Provider HTTP 402"));
+    for (const run of [0, 1, 2]) {
+      atHour(run * 7);
+      await review(run);
+    }
+    atHour(21);
+    model.mockRejectedValue(new Error("Provider HTTP 503"));
+    await review(3);
+    expect(model).toHaveBeenCalledTimes(4);
+    expect(states()).toEqual(["#1 partial/transient_failure"]);
+  });
+  it("is left alone while another process works on it", async () => {
+    const { client } = github();
+    const { store, model, reconcile, review, states, atHour, unwritable } = operations(client);
+    await reconcile(0);
+    await review(0, { output: unwritable() });
+    model.mockClear();
+    atHour(6.1);
+    expect(store.retryFailed(repo, "pr", Date.now() - 6 * 3600000)).toBe(1);
+    const claimed = store.claim(repo, "pr", "other process");
+    expect(claimed).toBeDefined();
+    await review(1);
+    expect(states()).toEqual(["#1 active/retry_after_failure"]);
+    expect(store.jobs(repo, "pr").find((j) => j.id === claimed!.id)?.owner).toBe("other process");
+    expect(model).not.toHaveBeenCalled();
+  });
+});
+
 describe("A rate limit", () => {
+  const limited = () => answer({}, 429);
+  it("puts a review that had a window to itself behind the others", async () => {
+    const { world, client } = github();
+    const { model, reconcile, review, states } = operations(client);
+    world.others = [11, 12];
+    world.fault = (route) => (route === newFile ? limited() : undefined);
+    await reconcile(0);
+    await review(0);
+    expect(states()).toEqual(["#1 partial/github_window_exceeded", "#11 pending", "#12 pending"]);
+    world.fault = () => undefined;
+    await review(1);
+    expect(states()).toEqual(["#1 completed_current", "#11 completed_current", "#12 completed_current"]);
+    expect(model.mock.calls.map(([, evidence]) => evidence.number)).toEqual([11, 11, 12, 12, 1, 1]);
+  });
+  it("lets a review keep its place when others had used part of the window", async () => {
+    const { world, client } = github();
+    const { model, reconcile, review, states } = operations(client);
+    world.others = [11, 12];
+    // The limit hits after the first of two calls for PR 11.
+    world.fault = () => (model.mock.calls.length === 3 ? limited() : undefined);
+    await reconcile(0);
+    await review(0);
+    expect(states()).toEqual(["#1 completed_current", "#11 partial/github_cooldown", "#12 pending"]);
+    world.fault = () => undefined;
+    await review(1);
+    expect(model.mock.calls.map(([, evidence]) => evidence.number)).toEqual([1, 1, 11, 11, 12, 12]);
+  });
+  it("gives an oversized review a rest of six hours after any further try without a finished call", async () => {
+    const { world, client } = github();
+    const { reconcile, review, states, atHour } = operations(client);
+    world.others = [11];
+    world.fault = (route) => (route === newFile ? limited() : undefined);
+    await reconcile(0);
+    await review(0);
+    expect(states()).toEqual(["#1 partial/github_window_exceeded", "#11 pending"]);
+    // PR 11 goes first and uses part of the window. In a busy repository that is so in every run.
+    atHour(1);
+    await review(1);
+    expect(states()).toEqual(["#1 failed/github_window_exceeded", "#11 completed_current"]);
+    const requests = world.requests;
+    atHour(6.9);
+    await review(2);
+    expect(world.requests).toBe(requests);
+    // Back after six hours, still behind the others, and with one try only.
+    world.others = [11, 12];
+    atHour(7.1);
+    await reconcile(71);
+    await review(3);
+    expect(states()).toEqual(["#1 failed/github_window_exceeded", "#11 completed_current", "#12 completed_current"]);
+    world.fault = () => undefined;
+    atHour(13.2);
+    await review(4);
+    expect(states()).toEqual(["#1 completed_current", "#11 completed_current", "#12 completed_current"]);
+  });
+  it("does not count tries while the cooldown is still running", async () => {
+    const { world, client } = github();
+    const { reconcile, review, states, atHour } = operations(client);
+    world.fault = (route) => (route === newFile ? limited() : undefined);
+    await reconcile(0);
+    for (const run of [0, 1, 2]) await review(run);
+    expect(states()).toEqual(["#1 partial/github_window_exceeded"]);
+    atHour(1);
+    await review(3);
+    expect(states()).toEqual(["#1 failed/github_window_exceeded"]);
+  });
+  it("leaves the order of all other reviews alone and puts those that got nowhere last", async () => {
+    const { world, client } = github();
+    const { store, reconcile } = operations(client);
+    world.others = [11, 12, 13, 14, 15];
+    await reconcile(0);
+    const id = (number: number) => store.jobs(repo, "pr").find((j) => j.number === number)!.id;
+    store.set(id(1), "pending", "github_window_exceeded"); // Back after a rest.
+    store.set(id(11), "partial", "github_window_exceeded");
+    store.set(id(12), "partial", "github_cooldown");
+    store.set(id(14), "pending", "retry_after_failure");
+    store.set(id(15), "partial", "transient_failure");
+    const claimed = Array.from({ length: 6 }, (_, i) => store.claim(repo, "pr", `worker ${i}`)?.number);
+    expect(claimed).toEqual([12, 13, 14, 15, 11, 1]);
+  });
+  it("does not stop a review that finishes one call in every window", async () => {
+    const { world, client } = github();
+    const { model, reconcile, review, states } = operations(client);
+    world.files = [file(`${"long line ".repeat(6000)}\n`)];
+    await reconcile(0);
+    let run = 0;
+    for (; run < 20 && !states().includes("#1 completed_current"); run++) {
+      const before = model.mock.calls.length;
+      world.fault = () => (model.mock.calls.length > before ? limited() : undefined);
+      await review(run);
+      expect(model.mock.calls.length - before).toBeLessThanOrEqual(1);
+      expect(states()).toEqual([expect.stringMatching(/^#1 (partial.github_window_exceeded|completed_current)$/)]);
+    }
+    const batchesReviewed = new Set(model.mock.calls.map((call) => (call as unknown[])[2])).size;
+    expect(batchesReviewed).toBeGreaterThan(5);
+    expect(model).toHaveBeenCalledTimes(batchesReviewed);
+    expect(run).toBe(batchesReviewed + 1);
+  });
   it.each([
     ["429", () => answer({}, 429)],
     ["403 without remaining requests", () => answer({}, 403, { "x-ratelimit-remaining": "0" })],
@@ -499,7 +810,7 @@ describe("A rate limit", () => {
     world.fault = (route) => (route === newFile ? limit() : undefined);
     await reconcile(0);
     await review(0);
-    expect(store.jobs(repo, "pr").map((j) => [j.state, j.reason])).toEqual([["partial", "github_cooldown"]]);
+    expect(store.jobs(repo, "pr").map((j) => [j.state, j.reason])).toEqual([["partial", "github_window_exceeded"]]);
     world.fault = () => undefined;
     await reconcile(1);
     await review(1);

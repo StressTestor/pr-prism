@@ -294,7 +294,7 @@ describe("Transient failure retry", () => {
     await run(store, dir, sourceOf(evidence), denied);
     await run(store, dir, sourceOf(evidence), denied, { runId: "second" });
     expect(calls).toBe(1);
-    expect(jobsOf(store)[0]).toMatchObject({ state: "failed", reason: "provider_or_schema_failure" });
+    expect(jobsOf(store)[0]).toMatchObject({ state: "failed", reason: "provider_refused" });
   });
 
   it("parks GitHub cooldowns without counting them and stops all workers from claiming", async () => {
@@ -310,7 +310,8 @@ describe("Transient failure retry", () => {
     });
     await run(store, dir, source, ok, { accounts: [account("a"), account("b")] });
     expect(gets).toBeLessThanOrEqual(2);
-    expect(jobsOf(store).filter((j) => j.state === "partial" && j.reason === "github_cooldown").length).toBe(gets);
+    const parked = ["github_cooldown", "github_window_exceeded"];
+    expect(jobsOf(store).filter((j) => j.state === "partial" && parked.includes(j.reason ?? "")).length).toBe(gets);
     // Cooldowns are systemic, not the item's fault: many of them never exhaust the retry cap.
     for (let i = 0; i < 4; i++) await run(store, dir, source, ok, { runId: `cool${i}` });
     cooling = false;
