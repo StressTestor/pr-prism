@@ -360,6 +360,46 @@ describe("REST pagination", () => {
       expect(items.map((item) => item.number)).toEqual(Array.from({ length: 200 }, (_, i) => 400 - i));
       expect(pagesAsked(listMock)).toEqual(["1x100", "2x100", "3x100"]);
     });
+
+    // Issue lists carry a cursor in their next link. It names the last row, and `page` is ignored next to it.
+    const listingWithCursor = (rows: any[]) =>
+      vi.fn(async ({ page, per_page, after }: { page: number; per_page: number; after?: string }) => {
+        const start = after ? rows.findIndex((row) => row.number < Number(after)) : (page - 1) * per_page;
+        const data = start < 0 ? [] : rows.slice(start, start + per_page);
+        const next = `https://api.github.com/repositories/1/issues?page=${page + 1}&after=${data.at(-1)?.number}`;
+        const last = data.length === 0 || data.at(-1) === rows.at(-1);
+        return { headers: last ? {} : { link: `<${next}>; rel="next", <https://api.github.com/x>; rel="prev"` }, data };
+      });
+
+    it("keeps every issue when one that was already read closes", async () => {
+      const client = new GitHubClient("token", "owner", "repo");
+      const rows = Array.from({ length: 1000 }, (_, i) => restRow(1000 - i));
+      const expected = rows.slice(0, 500).map((row) => row.number);
+      const list = listingWithCursor(rows);
+      const listForRepoMock = vi.fn(async (query: any) => {
+        const answer = await list(query);
+        if (list.mock.calls.length === 2) rows.splice(2, 1);
+        return answer;
+      });
+      (client as any).octokit = { issues: { listForRepo: listForRepoMock } };
+
+      const items = await client.fetchIssues({ maxItems: 500 });
+
+      expect(items.map((item) => item.number)).toEqual(expected);
+      expect(listForRepoMock).toHaveBeenCalledTimes(5);
+    });
+
+    it("reads an issue list with cursors to its end", async () => {
+      const client = new GitHubClient("token", "owner", "repo");
+      const rows = Array.from({ length: 250 }, (_, i) => restRow(250 - i));
+      const listForRepoMock = listingWithCursor(rows);
+      (client as any).octokit = { issues: { listForRepo: listForRepoMock } };
+
+      const items = await client.fetchIssues();
+
+      expect(items.map((item) => item.number)).toEqual(rows.map((row) => row.number));
+      expect(listForRepoMock.mock.calls.map(([query]) => query.after)).toEqual([undefined, "151", "51"]);
+    });
   });
 
   it("stops REST pagination early when updatedAt is older than since", async () => {
