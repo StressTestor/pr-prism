@@ -53,28 +53,21 @@ describe.each(providers)("embedding requests to $provider", (config) => {
     expect(await errorFor(limited("7"))).toMatchObject({ statusCode: 429, retryAfterMs: 7_000 });
     expect(await errorFor(limited("Thu, 01 Jan 2026 00:01:30 GMT"))).toMatchObject({ retryAfterMs: 90_000 });
     expect((await errorFor(limited())).retryAfterMs).toBeUndefined();
-    expect(await errorFor(() => new Response("", { status: 503 }))).toMatchObject({ statusCode: 503 });
+    expect((await errorFor(limited())).detail).toBe("429 slow down");
+    const starting = () => new Response("", { status: 503, headers: { "retry-after": "20" } });
+    expect(await errorFor(starting)).toMatchObject({ statusCode: 503, retryAfterMs: 20_000 });
   });
 
-  it.each([
-    ["OpenAI, no credit", { message: "You exceeded your current quota.", type: "insufficient_quota", code: null }],
-    ["OpenAI, budget spent", { message: "Limit reached.", type: "x", code: "project_spend_limit_exceeded" }],
-    ["Kimi, account suspended", { message: "Check your balance.", type: "exceeded_current_quota_error" }],
-  ])("report a 429 that no wait can cure as used-up credit: %s", async (_label, error) => {
-    const headers = { "retry-after": "5" };
-    expect(await errorFor(() => Response.json({ error }, { status: 429, headers }))).toMatchObject({
-      statusCode: 402,
-      reason: "Credit or quota used up (429)",
-    });
-  });
-
-  it.each([
-    ["OpenAI", { message: "Rate limit reached: Limit 40000, Used 39000", type: "tokens", code: "rate_limit_exceeded" }],
-    // Google words its per-minute limits like this, too.
-    ["Gemini", { message: "You exceeded your current quota, please check your plan", status: "RESOURCE_EXHAUSTED" }],
-    ["Kimi", { message: "Too many requests", type: "rate_limit_reached_error" }],
-  ])("keep an ordinary rate limit a 429: %s", async (_label, error) => {
-    expect((await errorFor(() => Response.json({ error }, { status: 429 }))).statusCode).toBe(429);
+  it("carry the provider's own words, safe to print", async () => {
+    const said = `{"error": {"message": "\u001b[2Jinput\r\n is   too long",\u0007 "key": "${config.apiKey ?? "none"}", "id": "sk-abcdefghijkl"}}`;
+    for (const status of [400, 403, 500]) {
+      const { detail } = await errorFor(() => new Response(said, { status }));
+      expect(detail).toMatch(new RegExp(`^${status} \\{"error": \\{"message": " \\[2Jinput is too long", "key": "`));
+      expect(detail).not.toMatch(/sk-abc|secret-key/);
+    }
+    const long = await errorFor(() => new Response("word ".repeat(1000), { status: 400 }));
+    expect(long.detail!.length).toBeLessThanOrEqual(200);
+    expect((await errorFor(() => new Response("", { status: 500 }))).detail).toBeUndefined();
   });
 
   it("mark an answer without usable vectors as answered, not as failed", async () => {
@@ -85,6 +78,50 @@ describe.each(providers)("embedding requests to $provider", (config) => {
     const embedder = await createEmbeddingProvider(config);
     await embedder.embedBatch(["cut here \ud83d", "whole \ud83d\ude42"]);
     expect(sent.at(-1)).toEqual(["cut here \ufffd", "whole \ud83d\ude42"]);
+  });
+});
+
+describe("a 429 with a code for used-up credit", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  const noCredit = { message: "You exceeded your current quota.", type: "insufficient_quota", code: null };
+  const overBudget = { message: "Limit reached.", type: "x", code: "project_spend_limit_exceeded" };
+  const suspended = { message: "Check your balance.", type: "exceeded_current_quota_error" };
+  const perMinute = { message: "Rate limit reached: Limit 40000", type: "tokens", code: "rate_limit_exceeded" };
+
+  async function errorFrom(config: { provider: string; baseUrl?: string }, error: object): Promise<ProviderError> {
+    const embedder = await createEmbeddingProvider({ model: "custom", apiKey: "k", dimensions: 2, ...config });
+    const answer = Response.json({ error }, { status: 429, headers: { "retry-after": "5" } });
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(answer));
+    return embedder.embedBatch(["one"]).then(
+      () => undefined,
+      (e) => e,
+    );
+  }
+
+  it.each([
+    ["OpenAI", { provider: "openai" }, noCredit],
+    ["OpenAI", { provider: "openai" }, overBudget],
+    ["OpenAI in the EU", { provider: "openai", baseUrl: "https://eu.api.openai.com/v1" }, noCredit],
+    ["Kimi", { provider: "kimi" }, suspended],
+    ["Kimi, international", { provider: "openai", baseUrl: "https://api.moonshot.ai/v1" }, suspended],
+  ])("is no rate limit at %s", async (_label, config, error) => {
+    expect(await errorFrom(config, error)).toMatchObject({ statusCode: 402, reason: "Credit or quota used up (429)" });
+  });
+
+  it.each([
+    // Documents insufficient_quota for a limit per minute.
+    ["Alibaba", { provider: "openai", baseUrl: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1" }],
+    ["a host that only looks like OpenAI", { provider: "openai", baseUrl: "https://api.openai.com.example.net/v1" }],
+    ["a local server", { provider: "openai", baseUrl: "http://localhost:8080/v1" }],
+    ["Jina", { provider: "jina" }],
+    ["Voyage", { provider: "voyageai" }],
+  ])("is an ordinary rate limit at %s", async (_label, config) => {
+    expect(await errorFrom(config, noCredit)).toMatchObject({ statusCode: 429, retryAfterMs: 5_000 });
+  });
+
+  it("leaves an ordinary rate limit at OpenAI alone", async () => {
+    expect((await errorFrom({ provider: "openai" }, perMinute)).statusCode).toBe(429);
   });
 });
 

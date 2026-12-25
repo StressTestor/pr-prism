@@ -4,6 +4,7 @@ import {
   ProviderError,
   type ProviderErrorOptions,
   parseRetryAfter,
+  providerExcerpt,
 } from "./errors.js";
 import { endpointFingerprint, normalizeHttpBaseUrl } from "./provider-url.js";
 import type { EmbeddingProvider } from "./types.js";
@@ -75,14 +76,21 @@ function invalidEmbeddingResponse(reason: string): ProviderError {
 
 /**
  * OpenAI and Kimi answer 429, like a rate limit, when the account has no credit left or reached its budget. Waiting does
- * not help then, so it is reported as 402. Codes only: Google words its per-minute limits as a used-up quota, too.
+ * not help then, so it is reported as 402. Only on their own hosts: Alibaba documents insufficient_quota for a limit per
+ * minute. And only by code: Google words its limits per minute as a used-up quota, too.
  */
+const OUT_OF_CREDIT_HOSTS = /^(?:(?:\w+\.)?api\.openai\.com|api\.moonshot\.(?:cn|ai))$/;
 const OUT_OF_CREDIT =
   /"(?:insufficient_quota|credit_balance_exhausted|exceeded_current_quota_error|\w+_(?:spend|usage)_limit_exceeded)"/;
 
-async function responseError(provider: string, resp: Response, opts?: ProviderErrorOptions): Promise<ProviderError> {
+async function responseError(
+  provider: string,
+  resp: Response,
+  opts?: ProviderErrorOptions,
+  host = "",
+): Promise<ProviderError> {
   const body = await resp.text();
-  if (resp.status === 429 && OUT_OF_CREDIT.test(body)) {
+  if (resp.status === 429 && OUT_OF_CREDIT_HOSTS.test(host) && OUT_OF_CREDIT.test(body)) {
     return new ProviderError(
       provider,
       "Credit or quota used up (429)",
@@ -92,6 +100,8 @@ async function responseError(provider: string, resp: Response, opts?: ProviderEr
   }
   const error = classifyHttpError(provider, resp.status, body, opts);
   error.retryAfterMs = parseRetryAfter(resp.headers?.get("retry-after"));
+  const said = providerExcerpt(body, opts?.secrets);
+  if (said) error.detail = `${resp.status} ${said}`;
   return error;
 }
 
@@ -176,10 +186,8 @@ class OpenAIEmbeddings implements EmbeddingProvider {
       });
     }
     if (!resp.ok) {
-      throw await responseError("OpenAI Embeddings", resp, {
-        apiKeyEnvVar: "EMBEDDING_API_KEY",
-        secrets: [this.apiKey],
-      });
+      const opts = { apiKeyEnvVar: "EMBEDDING_API_KEY", secrets: [this.apiKey] };
+      throw await responseError("OpenAI Embeddings", resp, opts, new URL(this.baseUrl).hostname);
     }
     let responseBody: any;
     try {
@@ -357,7 +365,9 @@ class VoyageEmbeddings implements EmbeddingProvider {
     } catch (err: any) {
       throw classifyFetchError("VoyageAI", err, { apiKeyEnvVar: "EMBEDDING_API_KEY" });
     }
-    if (!resp.ok) throw await responseError("VoyageAI", resp, { apiKeyEnvVar: "EMBEDDING_API_KEY" });
+    if (!resp.ok) {
+      throw await responseError("VoyageAI", resp, { apiKeyEnvVar: "EMBEDDING_API_KEY", secrets: [this.apiKey] });
+    }
     const data = (await resp.json()) as any;
     if (!data.data || !Array.isArray(data.data)) {
       throw new ProviderError(

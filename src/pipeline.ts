@@ -12,6 +12,7 @@ import {
   type ProviderConfig,
   prepareEmbeddingText,
 } from "./embeddings.js";
+import { ProviderError, providerExcerpt } from "./errors.js";
 import { GitHubClient } from "./github.js";
 import { applyLabelActions, ensureLabelsExist, type LabelAction } from "./labels.js";
 import { itemMetadata, preserveItemMetadata } from "./metadata.js";
@@ -255,6 +256,7 @@ export async function runScan(
   const BATCH_SIZE = config.batch_size || (env.EMBEDDING_PROVIDER === "ollama" ? 50 : 10);
   let embedded = 0;
   const withoutVector: string[] = [];
+  let firstRefusal: ProviderError | undefined;
   const embedBatch = createBatchEmbedder(embedder, {
     onWait: (reason) => {
       embedSpinner.text = `${reason} (${embedded}/${newItems.length})`;
@@ -274,7 +276,10 @@ export async function runScan(
     for (let j = 0; j < batch.length; j++) {
       const item = batch[j];
       const vector = vectors[j];
-      if (!vector) withoutVector.push(`#${item.number}`);
+      if (vector instanceof ProviderError) {
+        withoutVector.push(`#${item.number}`);
+        firstRefusal ??= vector;
+      }
 
       const existing = store.getByNumber(repoFull, item.number);
       const metadata = preserveItemMetadata(itemMetadata(item), existing?.metadata);
@@ -287,7 +292,7 @@ export async function runScan(
         repo: repoFull,
         title: item.title,
         bodySnippet: item.body.slice(0, STORED_BODY_SNIPPET_MAX_CHARS),
-        embedding: vector && new Float32Array(vector),
+        embedding: vector instanceof ProviderError ? null : new Float32Array(vector),
         metadata,
         createdAt: item.createdAt,
         updatedAt: item.updatedAt,
@@ -303,10 +308,14 @@ export async function runScan(
   store.setMeta("last_embed_date", new Date().toISOString());
 
   let embedMsg = `Embedded ${newItems.length - withoutVector.length} new items (${skipped} unchanged, ${allItems.length} total)`;
-  if (withoutVector.length > 0) {
+  if (firstRefusal) {
+    const reason = providerExcerpt(firstRefusal.detail ?? firstRefusal.reason, [env.EMBEDDING_API_KEY]);
     const named = withoutVector.slice(0, 10).join(", ");
     const more = withoutVector.length > 10 ? ` and ${withoutVector.length - 10} more` : "";
-    embedMsg += chalk.yellow(` (no vector for ${named}${more}: left out of clustering, the next scan tries again)`);
+    embedMsg += chalk.yellow(
+      ` (no vector for ${named}${more}: left out of clustering, the next scan tries again. ` +
+        `Reason for ${withoutVector[0]}: ${reason})`,
+    );
   }
   embedSpinner.succeed(embedMsg);
 
@@ -318,6 +327,7 @@ export async function runScan(
         command: "scan",
         repo: repoFull,
         newItems: newItems.length,
+        withoutVector: withoutVector.length,
         skipped,
         total: allItems.length,
         ...stats,

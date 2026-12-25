@@ -23,7 +23,7 @@ function setup(script: Script = () => undefined) {
     if (outcome instanceof Error) throw outcome;
     return outcome ?? texts.map((text) => [text.length, 1]);
   };
-  const embed = createBatchEmbedder(
+  const embedOrRefuse = createBatchEmbedder(
     { dimensions: 2, embedBatch, embed: async (text) => (await embedBatch([text]))[0] },
     {
       onWait: (reason) => notes.push(reason),
@@ -32,9 +32,12 @@ function setup(script: Script = () => undefined) {
       },
     },
   );
+  /** The vectors, with null for a text that was refused. */
+  const embed = async (list: string[]) =>
+    (await embedOrRefuse(list)).map((vector) => (vector instanceof ProviderError ? null : vector));
   /** Requests that carried the caller's texts, as opposed to the control text. */
   const sent = () => calls.filter((texts) => texts.every((text) => text.startsWith("t")));
-  return { embed, calls, sent, sleeps, notes, slept: () => sleeps.reduce((sum, ms) => sum + ms, 0) };
+  return { embed, embedOrRefuse, calls, sent, sleeps, notes, slept: () => sleeps.reduce((sum, ms) => sum + ms, 0) };
 }
 
 const texts = (count: number) => Array.from({ length: count }, (_, i) => `t${String(i).padStart(2, "0")}`);
@@ -55,7 +58,7 @@ describe("createBatchEmbedder", () => {
   });
 
   describe("answers that no waiting changes", () => {
-    it.each([401, 402, 403, 404])("stops at once on %i and says what is wrong and what to do", async (status) => {
+    it.each([401, 402, 404])("stops at once on %i and says what is wrong and what to do", async (status) => {
       const { embed, calls, sleeps } = setup(() => httpError(status));
       await expect(embed(texts(50))).rejects.toThrow(`Stub: status ${status}. Do something about it`);
       expect(calls).toHaveLength(1);
@@ -80,13 +83,15 @@ describe("createBatchEmbedder", () => {
 
     it("waits a minute when the provider does not say how long", async () => {
       const { embed, sleeps } = setup((_, call) => (call <= 2 ? httpError(429) : undefined));
-      await embed(texts(5));
+      await embed(texts(1));
       expect(sleeps).toEqual([MINUTE, MINUTE]);
     });
 
     it("gives up after ten minutes without one accepted request", async () => {
       const { embed, calls, slept } = setup(() => httpError(429));
-      await expect(embed(texts(5))).rejects.toThrow(/Stub: status 429\..*10 min.*Try again in an hour.*batch_size/s);
+      await expect(embed(texts(1))).rejects.toThrow(
+        /^Stub: status 429\. No request was accepted in 10 min\. Try again in an hour$/,
+      );
       expect(slept()).toBe(10 * MINUTE);
       expect(calls).toHaveLength(11);
     });
@@ -111,16 +116,106 @@ describe("createBatchEmbedder", () => {
     it("starts counting again after every accepted request", async () => {
       // Nine minutes of refusals before each batch: far past the limit in total, never without progress in between.
       const { embed, slept } = setup((_, call) => (call % 10 ? httpError(429) : undefined));
-      for (let batch = 0; batch < 5; batch++) await embed(texts(5));
+      for (let batch = 0; batch < 5; batch++) await embed(texts(1));
       expect(slept()).toBe(45 * MINUTE);
     });
 
     it("does not hammer a provider that keeps refusing after a wait of zero", async () => {
       const { embed, calls, sleeps } = setup(() => httpError(429, 0));
-      await expect(embed(texts(5))).rejects.toThrow(/status 429/);
-      expect(sleeps.slice(0, 8)).toEqual([1_000, 1_000, 2_000, 4_000, 8_000, 16_000, 32_000, MINUTE]);
+      await expect(embed(texts(50))).rejects.toThrow(/status 429/);
+      expect(sleeps.slice(0, 8)).toEqual([1_000, 1_000, 2_000, 4_000, 8_000, 16_000, 28_000, MINUTE]);
       expect(Math.max(...sleeps)).toBe(MINUTE);
-      expect(calls.length).toBeLessThan(20);
+      expect(calls.length).toBeLessThan(25);
+    });
+  });
+
+  describe("a batch that alone is over a limit per minute", () => {
+    /** Accepts `perMinute` texts in any 60 s. The clock moves with the waits. `retryAfterMs` is what a refusal asks for. */
+    function limited(perMinute: number, retryAfterMs?: number, usedAtStart = 0) {
+      const accepted: Array<[at: number, count: number]> = [[0, usedAtStart]];
+      const bench = setup((list) => {
+        const now = bench.slept();
+        const used = accepted.filter(([at]) => now - at < MINUTE).reduce((sum, [, count]) => sum + count, 0);
+        if (used + list.length > perMinute) return httpError(429, retryAfterMs);
+        accepted.push([now, list.length]);
+        return undefined;
+      });
+      const sizes = () => bench.calls.map((list) => list.length);
+      return { ...bench, sizes, acceptedSizes: () => accepted.slice(1).map(([, count]) => count) };
+    }
+
+    it("is halved once it was refused for a full minute, and the rest of the scan starts at the size that went through", async () => {
+      const { embed, sizes, sleeps, slept, calls } = limited(19);
+      expect(await embed(texts(50))).toEqual(vectorsOf(texts(50)));
+      expect(sizes().slice(0, 5)).toEqual([50, 50, 25, 25, 13]);
+      expect(sleeps.slice(0, 2)).toEqual([MINUTE, MINUTE]);
+
+      const [sent, waited] = [calls.length, slept()];
+      expect(await embed(texts(50))).toEqual(vectorsOf(texts(50)));
+      // 13, 13, 13 and 11 texts, each a minute after the one before: refused once, then accepted.
+      expect(sizes().slice(sent)).toEqual([13, 13, 13, 13, 13, 13, 11, 11]);
+      expect(slept() - waited).toBe(4 * MINUTE);
+    });
+
+    it.each([1_000, 20_000])("waits as told until that minute is over: %i ms", async (retryAfterMs) => {
+      const { embed, sizes, slept } = limited(30, retryAfterMs);
+      expect(await embed(texts(50))).toEqual(vectorsOf(texts(50)));
+      const half = sizes().indexOf(25);
+      expect(
+        sizes()
+          .slice(0, half)
+          .every((size) => size === 50),
+      ).toBe(true);
+      expect(slept()).toBe(2 * MINUTE); // one before the cut, one between the halves
+    });
+
+    it("is not what a short wait means when the limit is only used up", async () => {
+      // A gateway that always asks for 1 s although its window is a minute. Cutting here would leave single texts for good.
+      const { embed, acceptedSizes } = limited(100, 1_000, 100);
+      for (let batch = 0; batch < 10; batch++) expect(await embed(texts(50))).toEqual(vectorsOf(texts(50)));
+      expect(acceptedSizes()).toEqual(new Array(10).fill(50));
+    });
+
+    it("never blames a text", async () => {
+      const { embed, sizes, slept } = limited(0);
+      await expect(embed(texts(50))).rejects.toThrow(
+        "Stub: status 429. No request was accepted in 10 min. Try again in an hour",
+      );
+      expect(sizes().at(-1)).toBe(1);
+      expect(slept()).toBe(10 * MINUTE);
+    });
+
+    it("is something else than a batch that holds a refused text: after that one, the next is sent whole", async () => {
+      const { embed, calls } = setup((list) => (list.includes("t17") ? httpError(400) : undefined));
+      await embed(texts(50));
+      const next = texts(100).slice(50);
+      await embed(next);
+      expect(calls.at(-1)).toEqual(next);
+    });
+  });
+
+  describe("a provider that says when it is back (503 with a retry-after)", () => {
+    it("is given that time before the same batch is sent again", async () => {
+      const { embed, calls, sleeps, notes } = setup((_, call) => (call === 1 ? httpError(503, 45_000) : undefined));
+      expect(await embed(texts(5))).toEqual(vectorsOf(texts(5)));
+      expect(calls).toEqual([texts(5), texts(5)]);
+      expect(sleeps).toEqual([45_000]);
+      expect(notes).toEqual(["Provider not ready, waiting 45s..."]);
+    });
+
+    it("is given up on after ten minutes, like one that limits the rate", async () => {
+      const { embed, calls, slept } = setup(() => httpError(503, MINUTE));
+      await expect(embed(texts(5))).rejects.toThrow(
+        "Stub: status 503. No request was accepted in 10 min. Try again in an hour",
+      );
+      expect(slept()).toBe(10 * MINUTE);
+      expect(calls.every((list) => list.length === 5)).toBe(true);
+    });
+
+    it("does not change what happens after other server errors", async () => {
+      const { embed, sleeps } = setup((_, call) => (call === 1 ? httpError(500, 45_000) : undefined));
+      await embed(texts(5));
+      expect(sleeps).toEqual([1_000]);
     });
   });
 
@@ -180,7 +275,9 @@ describe("createBatchEmbedder", () => {
     const expected = (count: number, bad: string[]) =>
       texts(count).map((text) => (bad.includes(text) ? null : [text.length, 1]));
 
-    it.each([400, 413, 422, 424])("is found by halving, without waiting, when it is answered %i", async (status) => {
+    it.each([
+      400, 403, 413, 422, 424,
+    ])("is found by halving, without waiting, when it is answered %i", async (status) => {
       const { embed, sent, sleeps } = setup(rejecting(["t17"], status));
       expect(await embed(texts(50))).toEqual(expected(50, ["t17"]));
       expect(sleeps).toEqual([]);
@@ -194,6 +291,13 @@ describe("createBatchEmbedder", () => {
     ])("is found when it is the %s of the batch", async (_label, bad) => {
       const { embed } = setup(rejecting([bad], 400));
       expect(await embed(texts(50))).toEqual(expected(50, [bad]));
+    });
+
+    it.each([403, 500, 200])("comes back as the error that refused it: %i", async (status) => {
+      const { embedOrRefuse } = setup(rejecting(["t01"], status));
+      const [good, refused] = await embedOrRefuse(texts(2));
+      expect(good).toEqual([3, 1]);
+      expect(refused).toMatchObject({ name: "ProviderError", statusCode: status });
     });
 
     it("is found when it is the only text", async () => {
@@ -264,6 +368,7 @@ describe("createBatchEmbedder", () => {
   describe("a provider that refuses every text", () => {
     it.each([
       ["400", () => httpError(400)],
+      ["403", () => httpError(403)],
       ["422", () => httpError(422)],
       ["vectors of the wrong size", () => httpError(200)],
       ["all-zero vectors", (list: string[]) => list.map(() => [0, 0])],

@@ -125,6 +125,8 @@ export class VectorStore {
               `run \`prism re-embed\` to re-embed with current provider, or \`prism reset\` to start fresh.`,
           );
         }
+      } else {
+        this.resizeEmptyVecItems();
       }
     } else if (tableCheck && this.dimensions === 0) {
       // Read-only mode: detect dimensions from existing data
@@ -138,8 +140,8 @@ export class VectorStore {
       }
     }
 
-    // Validate embedding model if one was specified
-    if (this.embeddingModel) {
+    // Validate embedding model if one was specified. Without a vector there is nothing it could fail to match.
+    if (this.embeddingModel && tableCheck && this.hasEmbeddings()) {
       const storedModel = this.getMeta("embedding_model");
       if (storedModel && storedModel !== this.embeddingModel) {
         this.db.close();
@@ -233,6 +235,24 @@ export class VectorStore {
 
   dropVecItems(): void {
     this.db.exec("DROP TABLE IF EXISTS vec_items");
+  }
+
+  /**
+   * An empty table can have its size from a scan that stopped because that very setting was wrong. There is no vector in
+   * it to protect, so it takes the size that is configured now.
+   */
+  private resizeEmptyVecItems(): void {
+    const table = this.db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='vec_items'").pluck();
+    const mustStay = () => this.hasEmbeddings() || String(table.get()).includes(`float[${this.dimensions}]`);
+    if (mustStay()) return;
+    // Asked again under the write lock: a scan in another process may have stored its first vector by now.
+    this.db
+      .transaction(() => {
+        if (mustStay()) return;
+        this.dropVecItems();
+        this.initVecItems();
+      })
+      .immediate();
   }
 
   initVecItems(): void {

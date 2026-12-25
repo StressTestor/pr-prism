@@ -11,6 +11,7 @@ import type { EmbeddingProvider, PipelineContext, PRItem } from "../types.js";
 
 const REPO = "acme/widgets";
 const MODEL = "stub-model";
+const API_KEY = "configured-key-1";
 const BATCH = 4;
 
 function item(number: number, over: Partial<PRItem> = {}): PRItem {
@@ -39,6 +40,7 @@ function vectorFor(text: string): number[] {
 }
 
 type Fault = (texts: string[], call: number) => unknown;
+type ScanSettings = { model?: string; json?: boolean };
 
 /** Answers every text with vectorFor, unless the fault returns an error for this call. */
 function stubEmbedder(fault: Fault = () => undefined) {
@@ -64,11 +66,11 @@ describe("scan: embedding and storing", () => {
   let output: string;
 
   /** One scan over exactly these items. REST, because that path reads the listing and nothing else from GitHub. */
-  async function scan(fetched: PRItem[], embedder: EmbeddingProvider, into = store) {
+  async function scan(fetched: PRItem[], embedder: EmbeddingProvider, into = store, settings: ScanSettings = {}) {
     output = "";
     const ctx = {
       config: { batch_size: BATCH, max_prs: 100 },
-      env: { EMBEDDING_PROVIDER: "openai", EMBEDDING_MODEL: MODEL },
+      env: { EMBEDDING_PROVIDER: "openai", EMBEDDING_MODEL: settings.model ?? MODEL, EMBEDDING_API_KEY: API_KEY },
       repoFull: REPO,
       github: {
         formatRateLimitWarning: () => undefined,
@@ -79,7 +81,7 @@ describe("scan: embedding and storing", () => {
       store: into,
       embedder,
     } as unknown as PipelineContext;
-    await runScan(ctx, { useRest: true });
+    await runScan(ctx, { useRest: true, json: settings.json });
   }
 
   /** The order in which a scan of these items embeds them. */
@@ -202,33 +204,44 @@ describe("scan: embedding and storing", () => {
       await expectHealthyRescanToFinish(rest);
     }
 
-    it.each([401, 402, 403, 404])("%i ends the scan with one request and no wait", (status) =>
-      expectStop(status, 1, []));
+    it.each([401, 402, 404])("%i ends the scan with one request and no wait", (status) => expectStop(status, 1, []));
 
     it.each([408, 500, 502, 503, 504, undefined])("%s for good ends it after about 30 s", (status) =>
       expectStop(status, 7, longOutage));
 
-    it("429 for good ends it after ten minutes", () => expectStop(429, 11, new Array(10).fill(60_000)));
+    it("429 for good ends it after ten minutes", () => {
+      const cuts = batches[position].length === 4 ? 2 : 0; // to two texts, then to one
+      return expectStop(429, 11 + cuts, new Array(10).fill(60_000));
+    });
 
-    it.each([400, 422, 200])("%i for every request ends it with the control text", (status) =>
+    it.each([400, 403, 422, 200])("%i for every request ends it with the control text", (status) =>
       expectStop(status, 2, []));
   });
 
   describe.each(positions)("when the provider has a bad moment in the %s batch", (_label, position) => {
     it.each([
-      ["429", 429, [60_000, 60_000]],
+      ["429", 429, [60_000]],
       ["502", 502, [1_000, 2_000]],
       ["a dropped connection", undefined, [1_000, 2_000]],
     ])("%s is waited out and leaves no trace", async (_name, status, waits) => {
       const { embedder, calls } = stubEmbedder((_, call) =>
-        call === position + 1 || call === position + 2 ? failure(status) : undefined,
+        call > position && call <= position + waits.length ? failure(status) : undefined,
       );
       await scan(fetched, embedder);
-      expect(calls).toHaveLength(5);
+      expect(calls).toHaveLength(batches.length + waits.length);
       expect(sleeps).toEqual(waits);
       expect(output).toContain("Embedded 9 new items (0 unchanged, 9 total)\n");
       expect({ rows: rows(), vectors: vectors() }).toEqual(await cleanState(fetched));
     });
+  });
+
+  it("gets through a limit per minute that no full batch fits into", async () => {
+    const { embedder, calls } = stubEmbedder((texts) => (texts.length > 2 ? failure(429) : undefined));
+    await scan(fetched, embedder);
+    expect(calls.map((texts) => texts.length)).toEqual([4, 4, 2, 2, 2, 2, 1]);
+    expect(sleeps).toEqual([60_000]);
+    expect(output).toContain("Embedded 9 new items (0 unchanged, 9 total)\n");
+    expect({ rows: rows(), vectors: vectors() }).toEqual(await cleanState(fetched));
   });
 
   describe.each(positions)("when one text of the %s batch cannot be embedded", (_label, position) => {
@@ -237,7 +250,7 @@ describe("scan: embedding and storing", () => {
     const rejecting = (status: number, text = textOf(bad)) =>
       stubEmbedder((texts) => (texts.includes(text) ? failure(status) : undefined));
 
-    it.each([400, 413, 422, 200, 500])("%i leaves that item without a vector and nothing else", async (status) => {
+    it.each([400, 403, 413, 422, 200, 500])("%i leaves that item without a vector and nothing else", async (status) => {
       await scan(fetched, rejecting(status).embedder);
 
       expect(sleeps).toEqual(status === 500 ? longOutage : []);
@@ -268,6 +281,65 @@ describe("scan: embedding and storing", () => {
       expect(store.getEmbedding(id)).toBeUndefined();
       expect(vectors()).toHaveLength(8);
       await expectHealthyRescanToFinish([reworded], listing, [fetched]);
+    });
+  });
+
+  describe("after a scan that stopped because a setting was wrong", () => {
+    const path = () => join(dir, "corrected.db");
+
+    async function stopWith(dimensions: number, model: string) {
+      const wrong = new VectorStore(path(), dimensions, model);
+      const { embedder } = stubEmbedder(() => failure(404));
+      await expect(scan(fetched, { ...embedder, dimensions }, wrong, { model })).rejects.toThrow("Stub: status 404. ");
+      wrong.close();
+    }
+
+    it.each([
+      ["model name", 4, "mistyped"],
+      ["number of dimensions", 7, MODEL],
+      ["provider", 7, "model-of-another-provider"],
+    ])("the scan with the right %s works", async (_label, dimensions, model) => {
+      await stopWith(dimensions, model);
+      const corrected = new VectorStore(path(), 4, MODEL);
+      try {
+        await scan(fetched, stubEmbedder().embedder, corrected);
+        expect({ rows: rows(corrected), vectors: vectors(corrected) }).toEqual(await cleanState(fetched));
+      } finally {
+        corrected.close();
+      }
+    });
+  });
+
+  describe("what it says about a text without a vector", () => {
+    const [first, second] = [order[1], order[3]];
+    const refusing = (refusal: ProviderError) =>
+      stubEmbedder((texts) => (texts.some((t) => t === textOf(first) || t === textOf(second)) ? refusal : undefined));
+
+    it("names the provider's reason for the first one", async () => {
+      const refusal = failure(400);
+      refusal.detail = "400 This model's maximum context length is 512 tokens";
+      await scan(fetched, refusing(refusal).embedder);
+      expect(output).toContain(
+        `(no vector for #${first.number}, #${second.number}: left out of clustering, the next scan tries again. ` +
+          `Reason for #${first.number}: 400 This model's maximum context length is 512 tokens)\n`,
+      );
+    });
+
+    it("falls back to the kind of failure, on one line, short, without keys and control characters", async () => {
+      const noise = `Answer is not JSON (<html>\r\n\u001b[31m ${API_KEY} sk-abcdefghijklmnop \u0007${"x ".repeat(500)}`;
+      await scan(fetched, refusing(new ProviderError("Stub", noise, "", 200)).embedder);
+      const line = output.split("\n").find((l) => l.includes("Reason for"))!;
+      expect(line).toContain("Reason for #3: Answer is not JSON (<html> [31m [REDACTED] [REDACTED] x x ");
+      expect(line).toMatch(/\.\.\.\)$/);
+      expect(line.length).toBeLessThan(400);
+    });
+
+    it("counts them in the JSON line", async () => {
+      const json = () => JSON.parse(output.split("\n").find((l) => l.startsWith("{"))!);
+      await scan(fetched, refusing(failure(400)).embedder, store, { json: true });
+      expect(json()).toMatchObject({ command: "scan", newItems: 9, withoutVector: 2 });
+      await scan(fetched, stubEmbedder().embedder, store, { json: true });
+      expect(json()).toMatchObject({ newItems: 2, skipped: 7, withoutVector: 0 });
     });
   });
 

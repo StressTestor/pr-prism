@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
+import Database from "better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
 import { VectorStore } from "../store.js";
 
@@ -38,9 +39,67 @@ describe("VectorStore", () => {
     dbs.push(path);
     const store1 = new VectorStore(path, 384, "model-a");
     store1.setMeta("embedding_model", "model-a");
+    store1.upsertEmbeddingOnly("other/repo:pr:1", new Float32Array(384).fill(0.1));
     store1.close();
 
     expect(() => new VectorStore(path, 384, "model-b")).toThrow("embedding model changed");
+  });
+
+  describe("a database a scan left without a single vector", () => {
+    /** What a scan writes before its first request, here with settings that turn out to be wrong. */
+    function afterStoppedScan(): string {
+      const path = tmpDb();
+      dbs.push(path);
+      const store = new VectorStore(path, 384, "mistyped");
+      store.setMeta("embedding_model", "mistyped");
+      store.close();
+      return path;
+    }
+
+    /** Whether running this commits anything to the database. */
+    function writes(path: string, run: () => void): boolean {
+      const watcher = new Database(path);
+      const version = () => watcher.pragma("data_version", { simple: true });
+      const before = version();
+      run();
+      const changed = version() !== before;
+      watcher.close();
+      return changed;
+    }
+
+    it("opens with another model", () => {
+      const path = afterStoppedScan();
+      const store = new VectorStore(path, 384, "corrected");
+      store.upsertEmbeddingOnly("test:pr:1", new Float32Array(384).fill(0.1));
+      expect(store.hasEmbeddings()).toBe(true);
+      store.close();
+    });
+
+    it("takes the vector size that is configured now", () => {
+      const path = afterStoppedScan();
+      const store = new VectorStore(path, 8, "corrected");
+      store.upsertEmbeddingOnly("test:pr:1", new Float32Array(8).fill(0.1));
+      expect(store.search(new Float32Array(8).fill(0.1), 1).map((hit) => hit.id)).toEqual(["test:pr:1"]);
+      store.close();
+      expect(() => new VectorStore(path, 384)).toThrow("dimension mismatch: database has 8-dim embeddings");
+    });
+
+    it("is left alone by an open that needs no change", () => {
+      const path = afterStoppedScan();
+      expect(writes(path, () => new VectorStore(path).close())).toBe(false);
+      expect(writes(path, () => new VectorStore(path, undefined, "corrected").close())).toBe(false);
+      expect(writes(path, () => new VectorStore(path, 384, "corrected").close())).toBe(false);
+      expect(writes(path, () => new VectorStore(path, 8).close())).toBe(true); // the watcher does notice a change
+    });
+
+    it("keeps its size when it is opened without one", () => {
+      const path = afterStoppedScan();
+      new VectorStore(path).close();
+      const store = new VectorStore(path, 384);
+      store.upsertEmbeddingOnly("test:pr:1", new Float32Array(384).fill(0.1));
+      expect(store.getEmbedding("test:pr:1")).toHaveLength(384);
+      store.close();
+    });
   });
 
   it("no mismatch when model matches", () => {

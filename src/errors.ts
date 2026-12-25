@@ -1,8 +1,11 @@
 import chalk from "chalk";
+import { stripControlChars } from "./sanitize.js";
 
 export class ProviderError extends Error {
   /** How long the provider asked to wait, if it sent a retry-after header. */
   retryAfterMs?: number;
+  /** The provider's own words, if it sent any: status and start of the body, safe to print. */
+  detail?: string;
 
   constructor(
     public provider: string,
@@ -113,6 +116,11 @@ export function classifyFetchError(provider: string, err: any, opts?: ProviderEr
   }
 
   return new ProviderError(provider, msg, "Check your configuration and try again");
+}
+
+/** Provider text for the end of a message: one short line without secrets and control characters. */
+export function providerExcerpt(text: string, secrets?: Array<string | undefined>, maxLength = 160): string {
+  return sanitizeProviderMessage(stripControlChars(text), secrets, maxLength);
 }
 
 /** Reads a retry-after header, which holds either seconds or an HTTP date. */
