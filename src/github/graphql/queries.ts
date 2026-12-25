@@ -63,3 +63,21 @@ export const AUTHOR_MERGE_COUNT_QUERY = `
     search(query: $q, type: ISSUE, first: 0) { issueCount }
   }
 `;
+
+/** Response field of the i-th search in a merge counts request. GitHub uses it in an error path too. */
+export const searchAlias = (i: number): string => `a${i}`;
+
+/** Query and variables that ask for the hit counts of several searches in one request. */
+export function mergeCountsRequest(searches: string[]): [query: string, variables: Record<string, string>] {
+  const fields = searches.map(
+    (_, i) => `${searchAlias(i)}: search(query: $q${i}, type: ISSUE, first: 0) { issueCount }`,
+  );
+  return [
+    `
+  query(${searches.map((_, i) => `$q${i}: String!`).join(", ")}) {
+    ${fields.join("\n    ")}
+  }
+`,
+    Object.fromEntries(searches.map((search, i) => [`q${i}`, search])),
+  ];
+}

@@ -52,21 +52,24 @@ export async function buildScorerContext(
     .slice(0, 50)
     .map(([author]) => author);
 
+  const uncached: string[] = [];
   for (const author of topAuthors) {
-    if (store && repo) {
-      const cached = store.getCachedAuthorMergeCount(repo, author);
-      if (cached !== undefined) {
-        authorMergeCounts.set(author, cached);
-        continue;
-      }
+    const cached = store && repo ? store.getCachedAuthorMergeCount(repo, author) : undefined;
+    authorMergeCounts.set(author, cached ?? 0);
+    if (cached === undefined) uncached.push(author);
+  }
+
+  if (uncached.length > 0) {
+    const found = await github.getAuthorMergeCountsGraphQL(uncached);
+    for (const [author, count] of found) {
+      authorMergeCounts.set(author, count);
+      if (store && repo) store.cacheAuthorMergeCount(repo, author, count);
     }
-    const count = await github.getAuthorMergeCountGraphQL(author);
-    authorMergeCounts.set(author, count);
-    if (store && repo) {
-      store.cacheAuthorMergeCount(repo, author, count);
+    // A failed lookup stays at 0 for this run and out of the cache, so the next run asks again
+    const failed = uncached.length - found.size;
+    if (failed > 0) {
+      console.warn(`warning: no merge count for ${failed} of ${topAuthors.length} authors, scored as 0 in this run`);
     }
-    // 300ms throttle — respects GitHub's ~30 req/min secondary rate limit on search
-    await new Promise((r) => setTimeout(r, 300));
   }
 
   return { authorMergeCounts };
