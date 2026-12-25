@@ -225,6 +225,23 @@ describe("Actual worker termination boundaries", () => {
   });
 });
 
+describe("Opening a database another worker is writing to", () => {
+  it("does not wait for the write lock when the schema is current", () => {
+    const { store, file } = setup();
+    store.db.exec("BEGIN IMMEDIATE");
+    try {
+      const started = performance.now();
+      const second = new OperationsStore(file);
+      stores.push(second);
+      expect(performance.now() - started).toBeLessThan(1000);
+      expect(second.db.pragma("user_version", { simple: true })).toBe(6);
+      expect(second.db.pragma("busy_timeout", { simple: true })).toBe(5000);
+    } finally {
+      store.db.exec("ROLLBACK");
+    }
+  });
+});
+
 describe("Uncertainty isolation", () => {
   it("blocks another job/account alias while a timeout outcome is uncertain", async () => {
     const { store, dir } = setup();
