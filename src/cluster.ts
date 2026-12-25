@@ -1,6 +1,7 @@
 import { isBotAuthor } from "./bots.js";
 import { selectCanonical } from "./canonical.js";
 import { DEFAULT_SCORING_WEIGHTS } from "./config.js";
+import { createCosineRows } from "./cosine-rows.js";
 import { normalizeDescriptionQuality, normalizeDiffSize } from "./scorer.js";
 import { cosineSimilarity, isZeroVector } from "./similarity.js";
 import type { VectorStore } from "./store.js";
@@ -53,13 +54,36 @@ export function scoreClusterItem(item: PRItem): ScoredPR {
   return { ...item, score, signals } as ScoredPR;
 }
 
+/**
+ * Connected components of two or more nodes, each in breadth-first order. A node is marked when it joins the queue:
+ * marking it when it leaves would visit in the same order, but queue it once per edge, and a low threshold has millions.
+ */
+function connectedComponents(neighbours: readonly (readonly number[])[]): number[][] {
+  const queued = new Uint8Array(neighbours.length);
+  const components: number[][] = [];
+  for (let start = 0; start < neighbours.length; start++) {
+    if (queued[start] || neighbours[start].length === 0) continue;
+    queued[start] = 1;
+    const queue = [start];
+    for (let head = 0; head < queue.length; head++) {
+      for (const next of neighbours[queue[head]]) {
+        if (queued[next]) continue;
+        queued[next] = 1;
+        queue.push(next);
+      }
+    }
+    components.push(queue);
+  }
+  return components;
+}
+
 export function findDuplicateClusters(store: VectorStore, items: PRItem[], opts: ClusterOptions): Cluster[] {
   const repos = Array.isArray(opts.repo) ? opts.repo : [opts.repo];
   const allEmbeddings = repos.length === 1 ? store.getAllEmbeddings(repos[0]) : store.getAllEmbeddingsMulti(repos);
 
   const itemMap = new Map<string, PRItem>();
   // Excluded before the graph is built, not after it is scored. An excluded
-  // item left in `embeddings` still joins the adjacency graph, so under
+  // item left in `vectors` still joins the adjacency graph, so under
   // single-linkage it can bridge two unrelated items into one component, and
   // it is still counted by the avg/min similarity pass below even after being
   // dropped from the cluster's item list.
@@ -77,22 +101,21 @@ export function findDuplicateClusters(store: VectorStore, items: PRItem[], opts:
   // first so the warning counts only rows a caller can actually do something
   // about. Store rows the caller did not pass in are left alone: whether they
   // belong in the graph is a separate question from bot filtering.
-  const embeddings = new Map<string, Float32Array>();
+  const ids: string[] = [];
+  const vectors: Float32Array[] = [];
   let zeroCount = 0;
   for (const [id, emb] of allEmbeddings) {
     if (excludedIds.has(id)) continue;
     if (isZeroVector(emb)) {
       zeroCount++;
     } else {
-      embeddings.set(id, emb);
+      ids.push(id);
+      vectors.push(emb);
     }
   }
   if (zeroCount > 0) {
     console.warn(`warning: ${zeroCount} items have zero-vector embeddings and were excluded from clustering`);
   }
-
-  const ids = [...embeddings.keys()];
-  const adjacency = new Map<string, Set<string>>();
 
   // Every pair, exact cosine. There used to be a candidate-limited path above
   // 5000 items that called store.search() with the clustering threshold, on the
@@ -101,48 +124,30 @@ export function findDuplicateClusters(store: VectorStore, items: PRItem[], opts:
   // path bought no speed, while the LIMIT truncated candidates and the
   // threshold was compared against a distance on the wrong scale. On the 5285
   // item corpus it found 26 clusters where exact pairwise finds 501, and took
-  // twice as long doing it. 5285 x 768 floats is milliseconds; there is nothing
-  // here to approximate.
-  for (let i = 0; i < ids.length; i++) {
-    const embA = embeddings.get(ids[i])!;
-    for (let j = i + 1; j < ids.length; j++) {
-      const embB = embeddings.get(ids[j])!;
-      const sim = cosineSimilarity(embA, embB);
-      if (sim >= opts.threshold) {
-        if (!adjacency.has(ids[i])) adjacency.set(ids[i], new Set());
-        if (!adjacency.has(ids[j])) adjacency.set(ids[j], new Set());
-        adjacency.get(ids[i])?.add(ids[j]);
-        adjacency.get(ids[j])?.add(ids[i]);
+  // twice as long doing it. createCosineRows makes the exact comparison cheap
+  // instead, with the same bits as cosineSimilarity.
+  //
+  // From here on an item is its index in `ids` and `vectors`. Rows arrive in
+  // order, so every neighbour list is ascending.
+  const cosineRows = createCosineRows();
+  const neighbours: number[][] = vectors.map(() => []);
+  cosineRows(vectors, (i, sims, base) => {
+    for (let j = i + 1; j < vectors.length; j++) {
+      if (sims[base + j] >= opts.threshold) {
+        neighbours[i].push(j);
+        neighbours[j].push(i);
       }
     }
-  }
+  });
 
-  const visited = new Set<string>();
   const clusters: Cluster[] = [];
 
   // Phase 1: BFS to find connected components
-  const rawComponents: string[][] = [];
-  for (const id of ids) {
-    if (visited.has(id) || !adjacency.has(id)) continue;
-
-    const component: string[] = [];
-    const queue = [id];
-    while (queue.length > 0) {
-      const current = queue.shift()!;
-      if (visited.has(current)) continue;
-      visited.add(current);
-      component.push(current);
-      for (const neighbor of adjacency.get(current) || []) {
-        if (!visited.has(neighbor)) queue.push(neighbor);
-      }
-    }
-
-    if (component.length >= 2) rawComponents.push(component);
-  }
+  const rawComponents = connectedComponents(neighbours);
 
   // Phase 2: Centroid refinement — eject items that aren't similar to the cluster centroid.
   // This breaks apart BFS mega-clusters where transitive chaining grouped unrelated items.
-  const refinedComponents: string[][] = [];
+  const refinedComponents: number[][] = [];
   for (const component of rawComponents) {
     if (component.length <= 3) {
       // Small clusters don't need refinement
@@ -151,23 +156,23 @@ export function findDuplicateClusters(store: VectorStore, items: PRItem[], opts:
     }
 
     // Compute centroid (mean embedding)
-    const dims = embeddings.get(component[0])!.length;
+    const dims = vectors[component[0]].length;
     const centroid = new Float32Array(dims);
-    for (const cid of component) {
-      const emb = embeddings.get(cid)!;
+    for (const member of component) {
+      const emb = vectors[member];
       for (let d = 0; d < dims; d++) centroid[d] += emb[d];
     }
     for (let d = 0; d < dims; d++) centroid[d] /= component.length;
 
     // Keep items above threshold similarity to centroid
-    const kept: string[] = [];
-    const ejected: string[] = [];
-    for (const cid of component) {
-      const sim = cosineSimilarity(embeddings.get(cid)!, centroid);
+    const kept: number[] = [];
+    const ejected: number[] = [];
+    for (const member of component) {
+      const sim = cosineSimilarity(vectors[member], centroid);
       if (sim >= opts.threshold) {
-        kept.push(cid);
+        kept.push(member);
       } else {
-        ejected.push(cid);
+        ejected.push(member);
       }
     }
 
@@ -176,15 +181,14 @@ export function findDuplicateClusters(store: VectorStore, items: PRItem[], opts:
     // not chain outliers, and dropping them is how legitimate members vanished
     // (e.g. issue #5297). Edges are checked against the original kept core so a
     // re-absorbed item can't cascade in more.
-    const originalKept = [...kept];
-    const trulyEjected: string[] = [];
-    for (const eid of ejected) {
-      const emb = embeddings.get(eid)!;
-      const linkedToKept = originalKept.some((kid) => cosineSimilarity(emb, embeddings.get(kid)!) >= opts.threshold);
+    const originalKept = new Set(kept);
+    const trulyEjected: number[] = [];
+    for (const member of ejected) {
+      const linkedToKept = neighbours[member].some((other) => originalKept.has(other));
       if (linkedToKept) {
-        kept.push(eid);
+        kept.push(member);
       } else {
-        trulyEjected.push(eid);
+        trulyEjected.push(member);
       }
     }
 
@@ -192,36 +196,20 @@ export function findDuplicateClusters(store: VectorStore, items: PRItem[], opts:
       refinedComponents.push(kept);
     }
 
-    // Re-cluster the remaining chain-outlier items among themselves.
+    // Re-cluster the remaining chain-outlier items among themselves, in the
+    // order they were ejected: an item is its position in `trulyEjected` here.
+    // Filling the lists by ascending position keeps each of them ascending.
     if (trulyEjected.length >= 2) {
-      const ejectedAdj = new Map<string, Set<string>>();
-      for (let i = 0; i < trulyEjected.length; i++) {
-        for (let j = i + 1; j < trulyEjected.length; j++) {
-          const sim = cosineSimilarity(embeddings.get(trulyEjected[i])!, embeddings.get(trulyEjected[j])!);
-          if (sim >= opts.threshold) {
-            if (!ejectedAdj.has(trulyEjected[i])) ejectedAdj.set(trulyEjected[i], new Set());
-            if (!ejectedAdj.has(trulyEjected[j])) ejectedAdj.set(trulyEjected[j], new Set());
-            ejectedAdj.get(trulyEjected[i])!.add(trulyEjected[j]);
-            ejectedAdj.get(trulyEjected[j])!.add(trulyEjected[i]);
-          }
+      const positions = new Map(trulyEjected.map((member, position) => [member, position]));
+      const ejectedNeighbours: number[][] = trulyEjected.map(() => []);
+      trulyEjected.forEach((member, position) => {
+        for (const other of neighbours[member]) {
+          const otherPosition = positions.get(other);
+          if (otherPosition !== undefined) ejectedNeighbours[otherPosition].push(position);
         }
-      }
-      // BFS on the chain-outlier items
-      const ejVisited = new Set<string>();
-      for (const eid of trulyEjected) {
-        if (ejVisited.has(eid) || !ejectedAdj.has(eid)) continue;
-        const subComp: string[] = [];
-        const q = [eid];
-        while (q.length > 0) {
-          const cur = q.shift()!;
-          if (ejVisited.has(cur)) continue;
-          ejVisited.add(cur);
-          subComp.push(cur);
-          for (const nb of ejectedAdj.get(cur) || []) {
-            if (!ejVisited.has(nb)) q.push(nb);
-          }
-        }
-        if (subComp.length >= 2) refinedComponents.push(subComp);
+      });
+      for (const subComp of connectedComponents(ejectedNeighbours)) {
+        refinedComponents.push(subComp.map((position) => trulyEjected[position]));
       }
     }
   }
@@ -231,8 +219,8 @@ export function findDuplicateClusters(store: VectorStore, items: PRItem[], opts:
     if (component.length < 2) continue;
 
     const clusterItems: ScoredPR[] = component
-      .map((cid) => {
-        const item = itemMap.get(cid);
+      .map((member) => {
+        const item = itemMap.get(ids[member]);
         return item ? scoreClusterItem(item) : null;
       })
       .filter((x): x is ScoredPR => x !== null)
@@ -248,15 +236,15 @@ export function findDuplicateClusters(store: VectorStore, items: PRItem[], opts:
     let totalSim = 0,
       pairs = 0,
       minSim = 1;
-    for (let i = 0; i < component.length; i++) {
-      const embA = embeddings.get(component[i])!;
-      for (let j = i + 1; j < component.length; j++) {
-        const sim = cosineSimilarity(embA, embeddings.get(component[j])!);
+    const memberVectors = component.map((member) => vectors[member]);
+    cosineRows(memberVectors, (i, sims, base) => {
+      for (let j = i + 1; j < memberVectors.length; j++) {
+        const sim = sims[base + j];
         totalSim += sim;
         if (sim < minSim) minSim = sim;
         pairs++;
       }
-    }
+    });
 
     clusters.push({
       id: 0, // reassigned below
