@@ -5,11 +5,8 @@ import { AUTHOR_MERGE_COUNT_QUERY, mergeCountsRequest, searchAlias } from "./que
 /** GitHub runs the searches of a request one after another, about 60 ms each, and cuts it off after 10 s. */
 const AUTHORS_PER_REQUEST = 25;
 const MAX_BATCHES_AT_ONCE = 2;
-/**
- * Requests in a row without a result before the remaining authors are given up: the five
- * attempts of withBackoff (retry.ts) in every slot, plus one more each. Bounds the wait in an outage.
- */
-const MAX_REQUESTS_WITHOUT_RESULT = 6 * MAX_BATCHES_AT_ONCE;
+/** Requests in a row without a result before the other authors are given up: about a minute of waiting in an outage. */
+const MAX_REQUESTS_WITHOUT_RESULT = 12;
 
 function mergedPRsBy(context: GitHubContext, author: string): string {
   return `repo:${context.owner}/${context.repo} type:pr author:${author} is:merged`;
@@ -88,8 +85,9 @@ export async function getAuthorMergeCountsGraphQL(
       });
     } catch (err: any) {
       // A refused token or a rate limit hits every request alike, so send no more of them.
-      // "Max retries exceeded" is how withBackoff ends when a 429 never clears.
-      if (err instanceof ProviderError || /rate limit|max retries exceeded/i.test(err.message)) {
+      // A 429 that never clears leaves withBackoff as a plain "Max retries exceeded", without its status.
+      const limited = err.errors?.some((e: any) => e.type === "RATE_LIMITED") || err.message === "Max retries exceeded";
+      if (err instanceof ProviderError || limited) {
         stopped = true;
         return;
       }
