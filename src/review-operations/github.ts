@@ -61,7 +61,9 @@ export class OperationsGitHub implements Source {
     if (cacheable) {
       const size = Buffer.byteLength(JSON.stringify(result));
       if (size <= 2 * 1024 * 1024) {
-        while (this.immutable.size && (this.immutableBytes + size > 64 * 1024 * 1024 || this.immutable.size >= 512)) {
+        // No entry limit: every check walks the same objects in order, so a limit below what the open PRs need
+        // evicts each object just before its next read.
+        while (this.immutable.size && this.immutableBytes + size > 64 * 1024 * 1024) {
           const key = this.immutable.keys().next().value!;
           this.immutableBytes -= this.immutable.get(key)!.size;
           this.immutable.delete(key);
