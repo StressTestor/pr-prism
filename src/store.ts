@@ -98,6 +98,8 @@ export function recordedNativeDimensions(provider: string, model: string, dbPath
   return Number.isInteger(dimensions) && dimensions > 0 ? dimensions : undefined;
 }
 
+const MAX_CLUSTER_EDGES_ENTRIES = 8;
+
 export class VectorStore {
   private db: Database.Database;
   private incidentWindows: readonly CompiledIncidentWindow[];
@@ -231,6 +233,11 @@ export class VectorStore {
         merge_count INTEGER NOT NULL,
         cached_at TEXT NOT NULL,
         PRIMARY KEY (author, repo)
+      );
+
+      CREATE TABLE IF NOT EXISTS cluster_edges (
+        name TEXT PRIMARY KEY,
+        data BLOB NOT NULL
       );
     `);
 
@@ -517,6 +524,34 @@ export class VectorStore {
       .prepare("SELECT id FROM items WHERE repo = ? AND id NOT IN (SELECT id FROM vec_items)")
       .all(repo) as Array<{ id: string }>;
     return rows.map((row) => row.id);
+  }
+
+  getClusterEdges(name: string): Buffer | undefined {
+    return this.db.prepare("SELECT data FROM cluster_edges WHERE name = ?").pluck().get(name) as Buffer | undefined;
+  }
+
+  /**
+   * Keeps the entries written last, one per threshold and set of repositories. They only save time, so when the database
+   * can't take one now (another process holds the lock, the disk is full), the command goes on without it.
+   */
+  saveClusterEdges(name: string, data: Buffer): void {
+    const wait = this.db.pragma("busy_timeout", { simple: true });
+    this.db.pragma("busy_timeout = 0");
+    try {
+      this.exclusively(() => {
+        this.db.prepare("DELETE FROM cluster_edges WHERE name = ?").run(name);
+        this.db.prepare("INSERT INTO cluster_edges (name, data) VALUES (?, ?)").run(name, data);
+        this.db
+          .prepare(
+            "DELETE FROM cluster_edges WHERE rowid NOT IN (SELECT rowid FROM cluster_edges ORDER BY rowid DESC LIMIT ?)",
+          )
+          .run(MAX_CLUSTER_EDGES_ENTRIES);
+      });
+    } catch (error) {
+      if (!(error instanceof Database.SqliteError)) throw error;
+    } finally {
+      this.db.pragma(`busy_timeout = ${wait}`);
+    }
   }
 
   hasEmbeddings(): boolean {

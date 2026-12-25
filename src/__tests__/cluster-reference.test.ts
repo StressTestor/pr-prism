@@ -80,7 +80,11 @@ function cluster(vectors: Float32Array[], threshold: number): Found[] {
   const item = { repo: "a/b", type: "issue", author: "someone", title: "" };
   const items = vectors.map((_, number) => ({ ...item, number }) as PRItem);
   const embeddings = new Map(vectors.map((v, i) => [`a/b:issue:${i}`, v]));
-  const store = { getAllEmbeddings: () => embeddings } as unknown as VectorStore;
+  const store = {
+    getAllEmbeddings: () => embeddings,
+    getClusterEdges: () => undefined,
+    saveClusterEdges: () => {},
+  } as unknown as VectorStore;
   return findDuplicateClusters(store, items, { threshold, repo: "a/b" }).map((c) => ({
     members: c.items.map((item) => item.number),
     avg: c.avgSimilarity,

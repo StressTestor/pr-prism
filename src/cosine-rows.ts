@@ -7,7 +7,12 @@ export type CosineRowVisitor = (i: number, sims: Float64Array, base: number) => 
 /** What computed the dot products of a set: the WebAssembly kernel or the JavaScript loop. */
 export type CosineEngine = "wasm" | "scalar";
 
-export type CosineRows = (vectors: readonly ArrayLike<number>[], visit: CosineRowVisitor) => CosineEngine;
+/** `rows` stops after that many rows, with each of them complete. The default is all of them. */
+export type CosineRows = (
+  vectors: readonly ArrayLike<number>[],
+  visit: CosineRowVisitor,
+  rows?: number,
+) => CosineEngine;
 
 interface Kernel {
   memory: WebAssembly.Memory;
@@ -70,7 +75,7 @@ function interleave(
 }
 
 /** Every dot product from the kernel, or false, with nothing visited, if its memory can't hold the set. */
-function kernelDots(kernel: Kernel, vectors: readonly Float32Array[], visit: CosineRowVisitor): boolean {
+function kernelDots(kernel: Kernel, vectors: readonly Float32Array[], visit: CosineRowVisitor, rows: number): boolean {
   const n = vectors.length;
   const dims = vectors[0].length;
   const cols = Math.ceil(n / TILE_COLS) * TILE_COLS;
@@ -83,8 +88,8 @@ function kernelDots(kernel: Kernel, vectors: readonly Float32Array[], visit: Cos
   const f32 = new Float32Array(kernel.memory.buffer);
   for (let j = 0; j < n; j += TILE_COLS) interleave(vectors, j, TILE_COLS, f32, columnsAt + j * dims);
 
-  for (let first = 0; first < n; first += BLOCK) {
-    const end = Math.min(first + BLOCK, n);
+  for (let first = 0; first < rows; first += BLOCK) {
+    const end = Math.min(first + BLOCK, rows);
     for (let i = first; i < end; i += TILE_ROWS) interleave(vectors, i, TILE_ROWS, f64, (i - first) * dims);
     for (let j = first; j < n; j += TILE_COLS) {
       for (let i = first; i < end; i += TILE_ROWS) {
@@ -98,10 +103,10 @@ function kernelDots(kernel: Kernel, vectors: readonly Float32Array[], visit: Cos
 }
 
 /** Every dot product in plain JavaScript, four columns at a time, straight from the vectors. */
-function scalarDots(vectors: readonly ArrayLike<number>[], visit: CosineRowVisitor): void {
+function scalarDots(vectors: readonly ArrayLike<number>[], visit: CosineRowVisitor, rows: number): void {
   const n = vectors.length;
   const dots = new Float64Array(n + 3);
-  for (let i = 0; i < n; i++) {
+  for (let i = 0; i < rows; i++) {
     const row = vectors[i];
     for (let j = i + 1; j < n; j += 4) {
       // Past the end the last column repeats. Those results are not read.
@@ -140,7 +145,7 @@ function scalarDots(vectors: readonly ArrayLike<number>[], visit: CosineRowVisit
 export function createCosineRows({ wasm = true }: { wasm?: boolean } = {}): CosineRows {
   let kernel: Kernel | null | undefined = wasm ? undefined : null;
 
-  return (vectors, visit) => {
+  return (vectors, visit, rows = vectors.length) => {
     const n = vectors.length;
     const dims = vectors[0]?.length ?? 0;
     const norms = new Float64Array(n);
@@ -164,9 +169,9 @@ export function createCosineRows({ wasm = true }: { wasm?: boolean } = {}): Cosi
     // done before the kernel is set up.
     if (n >= BLOCK && dims > 0 && vectors.every((vector) => vector instanceof Float32Array)) {
       if (kernel === undefined) kernel = loadKernel();
-      if (kernel && kernelDots(kernel, vectors, visitDots)) return "wasm";
+      if (kernel && kernelDots(kernel, vectors, visitDots, rows)) return "wasm";
     }
-    scalarDots(vectors, visitDots);
+    scalarDots(vectors, visitDots, rows);
     return "scalar";
   };
 }
