@@ -125,8 +125,6 @@ export class VectorStore {
               `run \`prism re-embed\` to re-embed with current provider, or \`prism reset\` to start fresh.`,
           );
         }
-      } else {
-        this.resizeEmptyVecItems();
       }
     } else if (tableCheck && this.dimensions === 0) {
       // Read-only mode: detect dimensions from existing data
@@ -140,10 +138,11 @@ export class VectorStore {
       }
     }
 
-    // Validate embedding model if one was specified. Without a vector there is nothing it could fail to match.
-    if (this.embeddingModel && tableCheck && this.hasEmbeddings()) {
+    // Validate embedding model if one was specified
+    if (this.embeddingModel) {
       const storedModel = this.getMeta("embedding_model");
-      if (storedModel && storedModel !== this.embeddingModel) {
+      // Without a single item, all there is may be the mistyped model of a scan that stopped because of it.
+      if (storedModel && storedModel !== this.embeddingModel && this.hasItems()) {
         this.db.close();
         throw new Error(
           `embedding model changed from ${storedModel} to ${this.embeddingModel}. ` +
@@ -238,21 +237,26 @@ export class VectorStore {
   }
 
   /**
-   * An empty table can have its size from a scan that stopped because that very setting was wrong. There is no vector in
-   * it to protect, so it takes the size that is configured now.
+   * Gives an empty table the configured vector size. It can have another one from a scan that stopped because that very
+   * setting was wrong. Only for a scan that has just recorded its settings: any other command could take the table away
+   * from a scan that still waits for its first answer.
    */
-  private resizeEmptyVecItems(): void {
-    const table = this.db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='vec_items'").pluck();
-    const mustStay = () => this.hasEmbeddings() || String(table.get()).includes(`float[${this.dimensions}]`);
-    if (mustStay()) return;
-    // Asked again under the write lock: a scan in another process may have stored its first vector by now.
-    this.db
-      .transaction(() => {
-        if (mustStay()) return;
-        this.dropVecItems();
-        this.initVecItems();
-      })
-      .immediate();
+  resizeEmptyVecItems(): void {
+    this.exclusively(() => {
+      const table = this.db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='vec_items'").pluck();
+      if (this.hasEmbeddings() || String(table.get()).includes(`float[${this.dimensions}]`)) return;
+      this.dropVecItems();
+      this.initVecItems();
+    });
+  }
+
+  private hasItems(): boolean {
+    return this.db.prepare("SELECT 1 FROM items LIMIT 1").get() !== undefined;
+  }
+
+  /** Runs this as one transaction under the write lock: no other process can change anything in between. */
+  exclusively<T>(work: () => T): T {
+    return this.db.transaction(work).immediate();
   }
 
   initVecItems(): void {

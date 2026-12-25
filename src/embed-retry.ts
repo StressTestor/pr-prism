@@ -28,8 +28,14 @@ const CONTROL_LIMIT_MS = 60_000;
  */
 type Fault = "account" | "later" | "provider" | "refused" | "unusable" | "too large";
 
-function faultOf({ statusCode: status, retryAfterMs }: ProviderError): Fault {
-  if (status === 429 || (status === 503 && retryAfterMs !== undefined)) return "later";
+/** A 503 with a retry-after: the provider is not ready and says when it will be. */
+function saysWhenReady({ statusCode, retryAfterMs }: ProviderError): boolean {
+  return statusCode === 503 && retryAfterMs !== undefined;
+}
+
+function faultOf(error: ProviderError): Fault {
+  const status = error.statusCode;
+  if (status === 429 || saysWhenReady(error)) return "later";
   if (status === undefined || status === 408 || status >= 500) return "provider";
   if (status === 401 || status === 402 || status === 404) return "account";
   return status >= 400 ? "refused" : "unusable";
@@ -85,8 +91,11 @@ export function createBatchEmbedder(
     return soFarMs + ms;
   }
 
-  /** One request, repeated only while the provider says to come back later. */
-  async function request(texts: string[]): Promise<Answer> {
+  /**
+   * One request, repeated while the provider says to come back later. A 503 is waited for one minute, or not at all with
+   * `patient` false, and then counts as trouble on the provider's side: the control text shows whether a text causes it.
+   */
+  async function request(texts: string[], patient = true): Promise<Answer> {
     let waitedMs = 0;
     for (;;) {
       try {
@@ -100,9 +109,12 @@ export function createBatchEmbedder(
         const fault = faultOf(error);
         if (fault === "account") throw stopError(error);
         if (fault !== "later") return { fault, error };
-        // Nothing went through for a minute, so nothing counts against the limit but this batch. Judging earlier would be
-        // wrong with gateways that always ask for a second: single texts would be left for the rest of the scan.
-        if (error.statusCode === 429 && texts.length > 1 && waitedMs >= RATE_LIMIT_WINDOW_MS) {
+        const minuteOver = waitedMs >= RATE_LIMIT_WINDOW_MS;
+        if (saysWhenReady(error)) {
+          if (minuteOver || !patient) return { fault: "provider", error };
+        } else if (minuteOver && texts.length > 1) {
+          // Nothing went through for a minute, so nothing counts against the limit but this batch. Judging earlier would
+          // be wrong with gateways that always ask for a second: single texts would be left for the rest of the scan.
           return { fault: "too large", error };
         }
         waitedMs = await waitAsTold(error, waitedMs);
@@ -114,7 +126,9 @@ export function createBatchEmbedder(
     let answer = await request(texts);
     const failingSince = Date.now();
     for (const [i, ms] of RETRY_WAITS_MS.entries()) {
-      if (answer.fault !== "provider" || Date.now() - failingSince > RETRY_WINDOW_MS) break;
+      // A 503 that says when to come back has had its minute already.
+      if (answer.fault !== "provider" || saysWhenReady(answer.error)) break;
+      if (Date.now() - failingSince > RETRY_WINDOW_MS) break;
       onWait?.(`Error (${answer.error.message.slice(0, 60)}), retry ${i + 1}/${RETRY_WAITS_MS.length}...`);
       await sleep(ms);
       answer = await request(texts);
@@ -132,7 +146,7 @@ export function createBatchEmbedder(
     if (texts.length > maxTexts) return embedInParts(texts, maxTexts);
     const half = Math.ceil(texts.length / 2);
     const retried = !textsCauseServerErrors;
-    const answer = await (retried ? requestWithRetries(texts) : request(texts));
+    const answer = await (retried ? requestWithRetries(texts) : request(texts, false));
     if (answer.vectors) return answer.vectors;
 
     const { fault } = answer;
@@ -141,13 +155,13 @@ export function createBatchEmbedder(
       return embedInParts(texts, half);
     }
     const waitedAlready = retried && fault === "provider";
-    const control = await (waitedAlready ? request(CONTROL) : requestWithRetries(CONTROL));
+    const control = await (waitedAlready ? request(CONTROL, false) : requestWithRetries(CONTROL));
     if (!control.vectors) throw stopError(control.error);
     textsCauseServerErrors ||= fault === "provider";
 
     if (texts.length === 1) {
       // The provider works, so unless it refused this very text the failure may have been a passing one.
-      const again = fault === "refused" ? answer : await request(texts);
+      const again = fault === "refused" ? answer : await request(texts, false);
       return again.vectors ?? [again.error];
     }
     return embedInParts(texts, half);

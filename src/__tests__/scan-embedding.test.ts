@@ -310,6 +310,101 @@ describe("scan: embedding and storing", () => {
     });
   });
 
+  describe("while the first scan of a database waits for its first answer", () => {
+    const path = () => join(dir, "shared.db");
+    const contents = (from: VectorStore) => ({ rows: rows(from), vectors: vectors(from) });
+    let first: VectorStore;
+    let answer: () => void;
+    let waiting: Promise<void>;
+
+    beforeEach(async () => {
+      first = new VectorStore(path(), 4, MODEL);
+      const { embedder } = stubEmbedder();
+      const answered = new Promise<void>((resolve) => {
+        answer = resolve;
+      });
+      await new Promise<void>((asked) => {
+        const embedBatch = async (texts: string[]) => {
+          asked();
+          await answered;
+          return embedder.embedBatch(texts);
+        };
+        waiting = scan(fetched, { ...embedder, embedBatch }, first);
+        waiting.catch(() => {});
+      });
+    });
+    afterEach(() => first.close());
+
+    it("a command with another vector size leaves its table alone", async () => {
+      new VectorStore(path(), 7, MODEL).close();
+      answer();
+      await waiting;
+      expect(contents(first)).toEqual(await cleanState(fetched));
+    });
+
+    it.each([
+      ["model", 4, "other-model"],
+      ["vector size", 7, MODEL],
+    ])("a scan with another %s takes the database over, and the first one stores nothing", async (_label, size, model) => {
+      const second = new VectorStore(path(), size, model);
+      const sized = async (texts: string[]) => texts.map((t) => [...vectorFor(t), 1, 1, 1].slice(0, size));
+      const embedder = { dimensions: size, embedBatch: sized, embed: async (text: string) => (await sized([text]))[0] };
+      await scan(items(3), embedder, second, { model });
+      const before = contents(second);
+
+      answer();
+      await expect(waiting).rejects.toThrow(
+        `another scan of this database runs with other embedding settings: ${model}, ${size} dimensions`,
+      );
+      expect(output).toContain("Embedding stopped, 0 of 9 items are stored.");
+      expect(before.vectors).toHaveLength(3);
+      expect(contents(second)).toEqual(before);
+      expect(second.getMeta("embedding_model")).toBe(model);
+      second.close();
+    });
+
+    it("a scan with the same settings gets along with it", async () => {
+      const second = new VectorStore(path(), 4, MODEL);
+      await scan(items(3), stubEmbedder().embedder, second);
+      second.close();
+      answer();
+      await waiting;
+      expect(rows(first)).toHaveLength(9);
+      expect(vectors(first)).toEqual((await cleanState(fetched)).vectors);
+    });
+  });
+
+  it("stores nothing more once a re-embed has moved the database to other settings", async () => {
+    const { embedder } = stubEmbedder((_, call) => {
+      if (call === 2) store.setMeta("embedding_config_hash", "of the re-embed");
+      return undefined;
+    });
+    await expect(scan(fetched, embedder)).rejects.toThrow("another scan of this database runs with other embedding");
+    expect(rows().map((row) => row.number)).toEqual(batches[0].map((it) => it.number));
+  });
+
+  it("stores a batch as a whole or not at all", async () => {
+    const upsert = store.upsert.bind(store);
+    let count = 0;
+    vi.spyOn(store, "upsert").mockImplementation((row) => {
+      if (++count === BATCH + 3) throw new Error("disk full");
+      upsert(row);
+    });
+    await expect(scan(fetched, stubEmbedder().embedder)).rejects.toThrow("disk full");
+    expect(rows().map((row) => row.number)).toEqual(batches[0].map((it) => it.number));
+    expect(vectors()).toHaveLength(BATCH);
+  });
+
+  it("is not blocked by a text that is always answered 503 with a retry-after", async () => {
+    const bad = batches[0][2];
+    const busy = failure(503);
+    busy.retryAfterMs = 5_000;
+    await scan(fetched, stubEmbedder((texts) => (texts.includes(textOf(bad)) ? busy : undefined)).embedder);
+    expect(sleeps.reduce((sum, ms) => sum + ms, 0)).toBe(60_000);
+    expect(output).toContain(`Embedded 8 new items (0 unchanged, 9 total) (no vector for #${bad.number}: `);
+    await expectHealthyRescanToFinish([bad]);
+  });
+
   describe("what it says about a text without a vector", () => {
     const [first, second] = [order[1], order[3]];
     const refusing = (refusal: ProviderError) =>

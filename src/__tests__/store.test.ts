@@ -10,6 +10,18 @@ function tmpDb(): string {
   return resolve(dir, "test.db");
 }
 
+const ITEM = {
+  id: "test/repo:pr:1",
+  type: "pr" as const,
+  number: 1,
+  repo: "test/repo",
+  title: "T",
+  bodySnippet: "B",
+  metadata: {},
+  createdAt: "2026-01-01",
+  updatedAt: "2026-01-01",
+};
+
 describe("VectorStore", () => {
   const dbs: string[] = [];
 
@@ -39,7 +51,7 @@ describe("VectorStore", () => {
     dbs.push(path);
     const store1 = new VectorStore(path, 384, "model-a");
     store1.setMeta("embedding_model", "model-a");
-    store1.upsertEmbeddingOnly("other/repo:pr:1", new Float32Array(384).fill(0.1));
+    store1.upsert({ ...ITEM, embedding: new Float32Array(384).fill(0.1) });
     store1.close();
 
     expect(() => new VectorStore(path, 384, "model-b")).toThrow("embedding model changed");
@@ -75,30 +87,49 @@ describe("VectorStore", () => {
       store.close();
     });
 
-    it("takes the vector size that is configured now", () => {
+    it("is refused with another model once it holds an item, even one without a vector", () => {
+      const path = afterStoppedScan();
+      const store = new VectorStore(path, 384, "mistyped");
+      store.upsert({ ...ITEM, embedding: null });
+      store.close();
+      expect(() => new VectorStore(path, 384, "corrected")).toThrow(
+        "embedding model changed from mistyped to corrected. run `prism re-embed`",
+      );
+    });
+
+    it("takes the configured vector size when a scan asks for it", () => {
       const path = afterStoppedScan();
       const store = new VectorStore(path, 8, "corrected");
+      store.resizeEmptyVecItems();
       store.upsertEmbeddingOnly("test:pr:1", new Float32Array(8).fill(0.1));
       expect(store.search(new Float32Array(8).fill(0.1), 1).map((hit) => hit.id)).toEqual(["test:pr:1"]);
       store.close();
       expect(() => new VectorStore(path, 384)).toThrow("dimension mismatch: database has 8-dim embeddings");
     });
 
-    it("is left alone by an open that needs no change", () => {
+    it("is not changed by opening it, whatever the settings", () => {
       const path = afterStoppedScan();
       expect(writes(path, () => new VectorStore(path).close())).toBe(false);
-      expect(writes(path, () => new VectorStore(path, undefined, "corrected").close())).toBe(false);
       expect(writes(path, () => new VectorStore(path, 384, "corrected").close())).toBe(false);
-      expect(writes(path, () => new VectorStore(path, 8).close())).toBe(true); // the watcher does notice a change
+      expect(writes(path, () => new VectorStore(path, 8, "corrected").close())).toBe(false);
+      const resize = () => {
+        const store = new VectorStore(path, 8);
+        store.resizeEmptyVecItems();
+        store.close();
+      };
+      expect(writes(path, resize)).toBe(true); // the watcher does notice a change
+      expect(writes(path, resize)).toBe(false);
     });
 
-    it("keeps its size when it is opened without one", () => {
+    it("keeps its size when another process has stored a vector by then", () => {
       const path = afterStoppedScan();
-      new VectorStore(path).close();
-      const store = new VectorStore(path, 384);
-      store.upsertEmbeddingOnly("test:pr:1", new Float32Array(384).fill(0.1));
-      expect(store.getEmbedding("test:pr:1")).toHaveLength(384);
-      store.close();
+      const late = new VectorStore(path, 8);
+      const early = new VectorStore(path, 384);
+      early.upsertEmbeddingOnly("test:pr:1", new Float32Array(384).fill(0.1));
+      late.resizeEmptyVecItems();
+      expect(early.getEmbedding("test:pr:1")).toHaveLength(384);
+      early.close();
+      late.close();
     });
   });
 

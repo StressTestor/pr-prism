@@ -203,13 +203,41 @@ describe("createBatchEmbedder", () => {
       expect(notes).toEqual(["Provider not ready, waiting 45s..."]);
     });
 
-    it("is given up on after ten minutes, like one that limits the rate", async () => {
-      const { embed, calls, slept } = setup(() => httpError(503, MINUTE));
-      await expect(embed(texts(5))).rejects.toThrow(
-        "Stub: status 503. No request was accepted in 10 min. Try again in an hour",
-      );
-      expect(slept()).toBe(10 * MINUTE);
-      expect(calls.every((list) => list.length === 5)).toBe(true);
+    it("is given up on after a minute, when the control text is refused as well", async () => {
+      const { embed, calls, sent, sleeps } = setup(() => httpError(503, 20_000));
+      await expect(embed(texts(5))).rejects.toThrow("Stub: status 503. Do something about it");
+      expect(sleeps).toEqual([20_000, 20_000, 20_000]);
+      expect(sent()).toHaveLength(4);
+      expect(calls).toHaveLength(5);
+    });
+
+    it("gets that minute for the control text, too, when it is the first to be refused like this", async () => {
+      const { embed, sleeps } = setup((list, call) => {
+        if (call === 2) return httpError(503, 20_000);
+        return list.includes("t01") ? httpError(400) : undefined;
+      });
+      expect(await embed(texts(2))).toEqual([[3, 1], null]);
+      expect(sleeps).toEqual([20_000]);
+    });
+
+    it("may mean a single text: that one is found, for one minute per scan", async () => {
+      const { embed, slept } = setup((list) => (list.includes("t03") ? httpError(503, 5_000) : undefined));
+      const expected = texts(8).map((text) => (text === "t03" ? null : [3, 1]));
+      for (let batch = 0; batch < 4; batch++) expect(await embed(texts(8))).toEqual(expected);
+      expect(slept()).toBe(MINUTE);
+    });
+
+    it("is not taken for a bad text when it needs a moment later in the scan", async () => {
+      let notReady = 0;
+      const { embed, sleeps } = setup((list) => {
+        if (notReady-- > 0) return httpError(503, 7_000);
+        return list.includes("t03") ? httpError(500) : undefined;
+      });
+      await embed(texts(8));
+      sleeps.length = 0;
+      notReady = 3;
+      expect(await embed(["t10", "t11"])).toEqual(vectorsOf(["t10", "t11"]));
+      expect(sleeps).toEqual([7_000, 7_000]);
     });
 
     it("does not change what happens after other server errors", async () => {

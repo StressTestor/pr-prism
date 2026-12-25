@@ -238,19 +238,23 @@ export async function runScan(
     },
     embedder.dimensions,
   );
-  const storedHash = store.getMeta("embedding_config_hash");
-  if (storedHash && storedHash !== configHash && store.hasEmbeddings()) {
-    throw new Error(
-      `embedding configuration changed (was ${storedHash}, now ${configHash}) while the database still contains ` +
-        "vectors from the previous configuration. Run `prism re-embed` to rebuild all vectors, or `prism reset` " +
-        "to start fresh.",
-    );
-  }
-  store.setMeta("embedding_model", env.EMBEDDING_MODEL);
-  store.setMeta("embedding_dimensions", String(embedder.dimensions));
-  store.setMeta("embedding_provider", env.EMBEDDING_PROVIDER);
-  store.setMeta("embedding_config_hash", configHash);
-  store.setMeta("schema_version", "1");
+  // Checked and recorded under one lock, so that no other scan can store its first vectors in between.
+  store.exclusively(() => {
+    const storedHash = store.getMeta("embedding_config_hash");
+    if (storedHash && storedHash !== configHash && store.hasEmbeddings()) {
+      throw new Error(
+        `embedding configuration changed (was ${storedHash}, now ${configHash}) while the database still contains ` +
+          "vectors from the previous configuration. Run `prism re-embed` to rebuild all vectors, or `prism reset` " +
+          "to start fresh.",
+      );
+    }
+    store.setMeta("embedding_model", env.EMBEDDING_MODEL);
+    store.setMeta("embedding_dimensions", String(embedder.dimensions));
+    store.setMeta("embedding_provider", env.EMBEDDING_PROVIDER);
+    store.setMeta("embedding_config_hash", configHash);
+    store.setMeta("schema_version", "1");
+    store.resizeEmptyVecItems();
+  });
 
   const embedSpinner = ora(`Embedding ${newItems.length} items...`).start();
   const BATCH_SIZE = config.batch_size || (env.EMBEDDING_PROVIDER === "ollama" ? 50 : 10);
@@ -263,15 +267,18 @@ export async function runScan(
     },
   });
 
+  const stop = (error: unknown): never => {
+    embedSpinner.fail(
+      `Embedding stopped, ${embedded} of ${newItems.length} items are stored. Run \`prism scan\` again for the rest.`,
+    );
+    throw error;
+  };
+
   for (let i = 0; i < newItems.length; i += BATCH_SIZE) {
     const batch = newItems.slice(i, i + BATCH_SIZE);
     const texts = batch.map((item) => prepareEmbeddingText(item, env.EMBEDDING_MODEL));
-    const vectors = await embedBatch(texts).catch((error) => {
-      embedSpinner.fail(
-        `Embedding stopped, ${embedded} of ${newItems.length} items are stored. Run \`prism scan\` again for the rest.`,
-      );
-      throw error;
-    });
+    const vectors = await embedBatch(texts).catch(stop);
+    const rows: Array<Parameters<VectorStore["upsert"]>[0]> = [];
 
     for (let j = 0; j < batch.length; j++) {
       const item = batch[j];
@@ -284,8 +291,7 @@ export async function runScan(
       const existing = store.getByNumber(repoFull, item.number);
       const metadata = preserveItemMetadata(itemMetadata(item), existing?.metadata);
 
-      // Per-item commit — crash-safe, already-embedded items persist
-      store.upsert({
+      rows.push({
         id: `${repoFull}:${item.type}:${item.number}`,
         type: item.type,
         number: item.number,
@@ -297,6 +303,23 @@ export async function runScan(
         createdAt: item.createdAt,
         updatedAt: item.updatedAt,
       });
+    }
+
+    // Per-batch commit — crash-safe, already-embedded items persist. Until the first batch is stored, a scan with other
+    // settings is let in, and a re-embed can change them at any time: they must still be the ones of these vectors.
+    try {
+      store.exclusively(() => {
+        if (store.getMeta("embedding_config_hash") !== configHash) {
+          throw new Error(
+            `another scan of this database runs with other embedding settings: ${store.getMeta("embedding_model")}, ` +
+              `${store.getMeta("embedding_dimensions")} dimensions. this one stored nothing more. settle on one ` +
+              "setting and run `prism scan` with it",
+          );
+        }
+        for (const row of rows) store.upsert(row);
+      });
+    } catch (error) {
+      stop(error);
     }
 
     embedded += batch.length;
