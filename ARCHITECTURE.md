@@ -55,7 +55,7 @@ src/                    # CLI tool (published to npm as prism-triage)
   prioritization.ts     # deterministic ranking + escalation policy on top of scorer.ts signals
   deep-reviewer.ts      # diff-grounded PR review and issue review schemas, untrusted input isolated in prompts
   review/               # review model tiers, output validation + error taxonomy, account-policy.ts (one account per provider endpoint, v4 and v5)
-  review-queue.ts       # durable SQLite review queue: per-account single lease, checkpoints, usage ledger
+  review-queue.ts       # durable SQLite review queue: per-account single lease, checkpoints, usage ledger; enqueueJobs() seeds a whole plan in one transaction, so a failure part way seeds nothing
   review-scheduler.ts   # provider account profiles (REVIEW_ACCOUNT_N_* / FEATHERLESS_API_KEY_N, max 5, one per endpoint), key fingerprints only
   review-operations/    # v5 `review --all-open`: separate db, GET-only github reads, metadata-first reconcile,
                         # selective evidence hydration, bounded --max-new-calls, crash recovery
