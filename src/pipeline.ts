@@ -63,8 +63,7 @@ export function resolveRepos(repoOverride?: string): string[] {
  * request, and has to load the model for it. With this option the size comes from the database, where the last scan
  * recorded it, and Ollama is contacted only if something embeds after all.
  *
- * Leave it off before a scan: runScan stores zero vectors for items it cannot embed, so a provider that is down has to
- * stop it before it starts.
+ * Leave it off before a scan, so that a provider that is down stops it before it reads anything from GitHub.
  */
 export async function createPipelineContext(
   repoOverride?: string,
