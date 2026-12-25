@@ -435,6 +435,8 @@ linked-fix changes and external actions. Unchanged metadata alone does not verif
 Probes rotate over at most 100 hydrated items per invocation; large hydrated backlogs need multiple
 invocations for a complete verification cycle. A 403/429 records a persistent reset/Retry-After cooldown and leaves the reliable cursor unchanged;
 retry the command after that time. Permission failures also fail closed and may require token repair.
+A 403 on a single file that is not a rate limit is reported as partial evidence and starts no cooldown.
+Repository counters, such as stars, open issues and the last push, do not count as a change.
 
 V4 queue inspection remains `prism review --queue-db PATH --status --json`. V5 inspection requires
 `prism review --operations --status --repo OWNER/REPO --type pr --json` (or `--operations-db PATH`).
