@@ -26,6 +26,10 @@ inputs:
     description: "Post a comment on PRs with triage results"
     required: false
     default: "true"
+  keep-database:
+    description: "Keep the database in the GitHub Actions cache, so that later runs embed only new and changed items. Runs on pull requests read it, all others save it"
+    required: false
+    default: "false"
 
 outputs:
   cluster-count:
@@ -81,6 +85,26 @@ runs:
           echo "LLM_MODEL=opencode/gpt-4o-mini"
         } > .env
 
+    # Another version, provider or model gets another cache: the vectors of one can't be used by the next.
+    - name: Name the kept database
+      id: database
+      if: inputs.keep-database == 'true'
+      shell: bash
+      env:
+        EMBEDDING_PROVIDER: ${{ inputs.embedding-provider }}
+        EMBEDDING_MODEL: ${{ inputs.embedding-model }}
+      run: |
+        settings=$(printf '%s\n' "$(prism --version)" "$EMBEDDING_PROVIDER" "$EMBEDDING_MODEL" | sha256sum | cut -c1-16)
+        echo "prefix=prism-triage-db-${settings}-" >> "$GITHUB_OUTPUT"
+
+    - name: Restore the kept database
+      if: inputs.keep-database == 'true' && hashFiles('data/prism.db') == ''
+      uses: actions/cache/restore@v5
+      with:
+        path: data/prism.db
+        key: ${{ steps.database.outputs.prefix }}${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: ${{ steps.database.outputs.prefix }}
+
     - name: Scan repository
       id: scan
       shell: bash
@@ -110,6 +134,14 @@ runs:
         echo "cluster-count=${cluster_count}" >> "$GITHUB_OUTPUT"
         echo "duplicate-percentage=${pct}" >> "$GITHUB_OUTPUT"
         echo "Found ${cluster_count} clusters (${pct}% of ${total_items} items)"
+
+    # Never from a pull request: no other run could use that copy, or, with pull_request_target, all of them would
+    - name: Save the kept database
+      if: inputs.keep-database == 'true' && github.event_name != 'pull_request' && github.event_name != 'pull_request_target'
+      uses: actions/cache/save@v5
+      with:
+        path: data/prism.db
+        key: ${{ steps.database.outputs.prefix }}${{ github.run_id }}-${{ github.run_attempt }}
 
     - name: Post PR comment
       if: inputs.comment-on-pr == 'true' && github.event_name == 'pull_request'
