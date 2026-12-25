@@ -2,7 +2,12 @@ import { Octokit } from "@octokit/rest";
 import type { VectorStore } from "../store.js";
 import type { PRItem, RateLimitInfo } from "../types.js";
 import { createWriteGate, type WriteGate } from "../write-gate.js";
-import { fetchIssuesGraphQL, fetchPRsGraphQL, getAuthorMergeCountGraphQL } from "./graphql/index.js";
+import {
+  fetchIssuesGraphQL,
+  fetchPRsGraphQL,
+  getAuthorMergeCountGraphQL,
+  getAuthorMergeCountsGraphQL,
+} from "./graphql/index.js";
 import { RateLimiter } from "./rate-limit.js";
 import {
   applyLabel,
@@ -12,6 +17,7 @@ import {
   fetchDiff,
   fetchFileContent,
   fetchIssues,
+  fetchItemsWithLabel,
   fetchPRs,
   fetchReviewCount,
   getAuthorMergeCount,
@@ -96,6 +102,11 @@ export class GitHubClient {
     return getAuthorMergeCountGraphQL(this.context, author);
   }
 
+  /** Merged PR counts for many authors in few requests. An author whose lookup failed is left out. */
+  async getAuthorMergeCountsGraphQL(authors: string[]): Promise<Map<string, number>> {
+    return getAuthorMergeCountsGraphQL(this.context, authors);
+  }
+
   // ── REST methods (kept as fallback) ───────────────────────────
 
   async fetchPRs(opts: FetchOptions = {}): Promise<PRItem[]> {
@@ -126,7 +137,11 @@ export class GitHubClient {
     return fetchCIStatus(this.context, prNumber);
   }
 
-  async applyLabel(number: number, label: string): Promise<void> {
+  fetchItemsWithLabel(label: string, wanted: ReadonlySet<number>): AsyncGenerator<number> {
+    return fetchItemsWithLabel(this.context, label, wanted);
+  }
+
+  async applyLabel(number: number, label: string | string[]): Promise<void> {
     return applyLabel(this.writeContext, number, label);
   }
 

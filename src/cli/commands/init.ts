@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import chalk from "chalk";
 import type { Command } from "commander";
 import { getRepos, loadConfig, loadEnvConfig, parseRepo } from "../../config.js";
-import { GitHubClient } from "../../github.js";
+import { probeGitHub } from "../../doctor.js";
 import {
   applyEmbeddingKey,
   detectRepoFromGit,
@@ -192,7 +192,7 @@ export function registerInitCommand(program: Command): void {
             const cfg = loadConfig();
             const en = loadEnvConfig();
             const { owner, repo } = parseRepo(getRepos(cfg)[0]);
-            await new GitHubClient(en.GITHUB_TOKEN, owner, repo).fetchPRs({ maxItems: 1 });
+            await probeGitHub(en.GITHUB_TOKEN, owner, repo);
           },
           checkEmbedding: async () => {
             const en = loadEnvConfig();

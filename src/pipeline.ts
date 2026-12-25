@@ -14,13 +14,19 @@ import {
 } from "./embeddings.js";
 import { ProviderError, providerExcerpt } from "./errors.js";
 import { GitHubClient } from "./github.js";
-import { applyLabelActions, ensureLabelsExist, type LabelAction } from "./labels.js";
+import { applyLabelActions, ensureLabelsExist, type LabelAction, labelSummary } from "./labels.js";
 import { itemMetadata, preserveItemMetadata } from "./metadata.js";
 import { classifyClusterRelation } from "./relations.js";
 import { escapeTableCell, sanitizeTitle } from "./sanitize.js";
 import { buildScorerContext, rankPRs } from "./scorer.js";
 import { cosineSimilarity, isZeroVector } from "./similarity.js";
-import { STORED_BODY_SNIPPET_MAX_CHARS, VECTOR_GEOMETRY_VERSION, VectorStore } from "./store.js";
+import {
+  nativeDimensionsKey,
+  recordedNativeDimensions,
+  STORED_BODY_SNIPPET_MAX_CHARS,
+  VECTOR_GEOMETRY_VERSION,
+  VectorStore,
+} from "./store.js";
 import type { EmbeddingProvider, PipelineContext, PRItem, StoreItem } from "./types.js";
 import { checkVisionAlignment } from "./vision.js";
 import { createWriteGate, resolveWriteMode } from "./write-gate.js";
@@ -54,9 +60,16 @@ export function resolveRepos(repoOverride?: string): string[] {
 
 // ── pipeline functions (used by individual commands and triage) ──
 
+/**
+ * `deferEmbedder` is for commands that never embed. Ollama tells its vector size only in answer to an embedding
+ * request, and has to load the model for it. With this option the size comes from the database, where the last scan
+ * recorded it, and Ollama is contacted only if something embeds after all.
+ *
+ * Leave it off before a scan, so that a provider that is down stops it before it reads anything from GitHub.
+ */
 export async function createPipelineContext(
   repoOverride?: string,
-  options?: { dbPath?: string },
+  options?: { dbPath?: string; deferEmbedder?: boolean },
 ): Promise<PipelineContext> {
   const config = loadConfig();
   const env = loadEnvConfig();
@@ -70,11 +83,20 @@ export async function createPipelineContext(
     model: env.EMBEDDING_MODEL,
     baseUrl: env.EMBEDDING_BASE_URL,
     dimensions: env.EMBEDDING_DIMENSIONS,
+    recordedNativeDimensions: options?.deferEmbedder
+      ? () => recordedNativeDimensions(env.EMBEDDING_PROVIDER, env.EMBEDDING_MODEL, options.dbPath)
+      : undefined,
   });
   const store = new VectorStore(options?.dbPath, embedder.dimensions, env.EMBEDDING_MODEL, {
     incidentWindows: config.incidents ?? [],
   });
   return { config, env, owner, repo, repoFull, github, store, embedder };
+}
+
+/** Lets commands that never embed open this database without asking the provider for its vector size. */
+function recordNativeDimensions(store: VectorStore, provider: string, model: string, embedder: EmbeddingProvider) {
+  if (embedder.nativeDimensions === undefined) return;
+  store.setMeta(nativeDimensionsKey(provider, model), String(embedder.nativeDimensions));
 }
 
 export async function reEmbedStoredItems(
@@ -113,6 +135,7 @@ export async function reEmbedStoredItems(
   store.setMeta("embedding_dimensions", String(embedder.dimensions));
   store.setMeta("embedding_provider", providerConfig.provider);
   store.setMeta("embedding_config_hash", effectiveEmbeddingConfigHash(providerConfig, embedder.dimensions));
+  recordNativeDimensions(store, providerConfig.provider, providerConfig.model, embedder);
   store.setMeta("schema_version", "1");
   // Every vector was just rewritten through upsertEmbeddingOnly, which
   // normalises, so the store now satisfies the current geometry. Without this
@@ -252,6 +275,7 @@ export async function runScan(
     store.setMeta("embedding_dimensions", String(embedder.dimensions));
     store.setMeta("embedding_provider", env.EMBEDDING_PROVIDER);
     store.setMeta("embedding_config_hash", configHash);
+    recordNativeDimensions(store, env.EMBEDDING_PROVIDER, env.EMBEDDING_MODEL, embedder);
     store.setMeta("schema_version", "1");
     store.resizeEmptyVecItems();
   });
@@ -464,9 +488,8 @@ export async function runDupes(
       });
     }
 
-    const applied = await applyLabelActions(github, actions, opts.dryRun);
-    const verb = opts.dryRun ? "Would apply" : "Applied";
-    console.log(chalk.green(`\n${verb} ${applied.length} labels`));
+    const sent = await applyLabelActions(github, actions, opts.dryRun);
+    console.log(chalk.green(`\n${labelSummary(actions.length, sent.length, opts.dryRun)}`));
   }
 
   return clusters;
@@ -596,9 +619,8 @@ export async function runDupesMulti(
       }
 
       if (actions.length > 0) {
-        const applied = await applyLabelActions(github, actions, opts.dryRun);
-        const verb = opts.dryRun ? "Would apply" : "Applied";
-        console.log(chalk.green(`\n${verb} ${applied.length} labels on ${repoStr}`));
+        const sent = await applyLabelActions(github, actions, opts.dryRun);
+        console.log(chalk.green(`\n${labelSummary(actions.length, sent.length, opts.dryRun, repoStr)}`));
       }
     }
   }
@@ -839,8 +861,8 @@ export async function runVision(
       reason: `Vision score: ${s.score.toFixed(2)} → ${s.classification}`,
     }));
 
-    await applyLabelActions(labelGithub, actions, opts.dryRun);
-    console.log(chalk.green(`\n${opts.dryRun ? "Would apply" : "Applied"} ${actions.length} labels`));
+    const sent = await applyLabelActions(labelGithub, actions, opts.dryRun);
+    console.log(chalk.green(`\n${labelSummary(actions.length, sent.length, opts.dryRun)}`));
   }
 
   return scores;

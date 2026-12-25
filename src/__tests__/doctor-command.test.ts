@@ -1,8 +1,6 @@
 import { Command } from "commander";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-const httpError = vi.hoisted(() => ({ status: 0 }));
-
 vi.mock("../config.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../config.js")>();
   return {
@@ -19,32 +17,21 @@ vi.mock("../config.js", async (importOriginal) => {
   };
 });
 
-vi.mock("../doctor.js", () => ({
+// The GitHub probe stays real, so the errors have the shape production produces.
+vi.mock("../doctor.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../doctor.js")>()),
   checkEmbeddingReachability: async () => ({ name: "embedding", status: "pass", detail: "ok" }),
 }));
 
-// Real retry wrapper, so the thrown error has the shape production produces.
-vi.mock("../github.js", async () => {
-  const { withRetryBackoff } = await import("../github/retry.js");
-  class GitHubClient {
-    async fetchPRs() {
-      return withRetryBackoff(async () => {
-        const err: any = new Error(`HTTP ${httpError.status}`);
-        err.status = httpError.status;
-        throw err;
-      });
-    }
-    getRateLimit() {
-      return { remaining: 1, limit: 1 };
-    }
-  }
-  return { GitHubClient };
-});
-
 import { registerDoctorCommand } from "../cli/commands/doctor.js";
 
-async function githubDetail(status: number): Promise<string> {
-  httpError.status = status;
+async function githubDetail(status: number, headers: Record<string, string> = {}): Promise<string> {
+  return failedDetail(async () => new Response(JSON.stringify({ message: `HTTP ${status}` }), { status, headers }));
+}
+
+async function failedDetail(fetchMock: () => Promise<Response>): Promise<string> {
+  vi.stubGlobal("fetch", fetchMock);
+  vi.spyOn(console, "error").mockImplementation(() => {});
   const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
   const program = new Command();
   registerDoctorCommand(program);
@@ -57,6 +44,7 @@ async function githubDetail(status: number): Promise<string> {
 }
 
 afterEach(() => {
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
 
@@ -71,5 +59,17 @@ describe("doctor github token check", () => {
 
   it("reports an inaccessible repository on 404", async () => {
     expect(await githubDetail(404)).toContain("owner/repo not found or not accessible");
+  });
+
+  it("reports a used-up rate limit on 403, not missing scopes", async () => {
+    const detail = await githubDetail(403, { "x-ratelimit-remaining": "0", "retry-after": "90" });
+    expect(detail).toBe("GitHub rate limit reached. Try again in 90 s");
+  });
+
+  it("asks GitHub once when there is no internet", async () => {
+    const cause = Object.assign(new Error("getaddrinfo ENOTFOUND api.github.com"), { code: "ENOTFOUND" });
+    const fetchMock = vi.fn().mockRejectedValue(Object.assign(new TypeError("fetch failed"), { cause }));
+    expect(await failedDetail(fetchMock)).toContain("Could not reach api.github.com");
+    expect(fetchMock).toHaveBeenCalledOnce();
   });
 });

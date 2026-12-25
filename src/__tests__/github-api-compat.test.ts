@@ -36,6 +36,7 @@ describe("GitHubClient public API compatibility", () => {
       "fetchPRsGraphQL",
       "fetchIssuesGraphQL",
       "getAuthorMergeCountGraphQL",
+      "getAuthorMergeCountsGraphQL",
       "fetchPRs",
       "fetchIssues",
       "getPR",
@@ -52,7 +53,7 @@ describe("GitHubClient public API compatibility", () => {
       "formatRateLimitWarning",
     ];
 
-    expect(expectedMethods).toHaveLength(19);
+    expect(expectedMethods).toHaveLength(20);
 
     for (const method of expectedMethods) {
       expect(typeof (client as any)[method]).toBe("function");

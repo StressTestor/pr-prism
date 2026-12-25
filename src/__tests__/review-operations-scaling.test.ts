@@ -10,6 +10,9 @@ import { reconcile, runOperations } from "../review-operations/runner.js";
 import { OperationsStore } from "../review-operations/store.js";
 import { getIsolatedEnv } from "./cli-test-env.js";
 
+// Each test walks 451 or 1,158 items through a database file. That can take over 5 s on a slow CI runner.
+vi.setConfig({ testTimeout: 20_000 });
+
 const repo = "example/project";
 const dirs: string[] = [];
 const stores: OperationsStore[] = [];

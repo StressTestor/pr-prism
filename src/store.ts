@@ -2,6 +2,7 @@ import { mkdirSync } from "node:fs";
 import { resolve } from "node:path";
 import Database from "better-sqlite3";
 import * as sqliteVec from "sqlite-vec";
+import { dimensionMismatchError, embeddingModelChangedError } from "./errors.js";
 import {
   type CompiledIncidentWindow,
   compileIncidentWindows,
@@ -52,6 +53,51 @@ export function l2DistanceToCosine(distance: number): number {
   return 1 - (distance * distance) / 2;
 }
 
+function resolveDbPath(dbPath?: string): string {
+  return (
+    dbPath ||
+    process.env.PRISM_DB_PATH ||
+    (process.env.PRISM_DATA_DIR
+      ? resolve(process.env.PRISM_DATA_DIR, "prism.db")
+      : resolve(process.cwd(), "data", "prism.db"))
+  );
+}
+
+/**
+ * prism_meta key for the vector size a model returns before any truncation. One row per model, so the size of the
+ * model that used to fill a database is never taken for the size of the one that fills it now.
+ */
+export function nativeDimensionsKey(provider: string, model: string): string {
+  return `embedding_native_dimensions:${provider}:${model}`;
+}
+
+/**
+ * Native vector size of a model as the last scan or re-embed recorded it, read without opening the store.
+ * Undefined when the database does not say: there is none yet, an older version wrote it, or it cannot be read, in
+ * which case opening the store reports why. Refuses a database that another model filled, as opening it would: no
+ * answer from the provider could make it usable.
+ */
+export function recordedNativeDimensions(provider: string, model: string, dbPath?: string): number | undefined {
+  let storedModel: string | undefined;
+  let recorded: string | undefined;
+  try {
+    // Not `readonly`: a read-only connection leaves the -wal and -shm files of a WAL database behind.
+    const db = new Database(resolveDbPath(dbPath), { fileMustExist: true });
+    try {
+      const value = db.prepare("SELECT value FROM prism_meta WHERE key = ?").pluck();
+      storedModel = value.get("embedding_model") as string | undefined;
+      recorded = value.get(nativeDimensionsKey(provider, model)) as string | undefined;
+    } finally {
+      db.close();
+    }
+  } catch {
+    return undefined;
+  }
+  if (model && storedModel && storedModel !== model) throw embeddingModelChangedError(storedModel, model);
+  const dimensions = Number(recorded);
+  return Number.isInteger(dimensions) && dimensions > 0 ? dimensions : undefined;
+}
+
 export class VectorStore {
   private db: Database.Database;
   private incidentWindows: readonly CompiledIncidentWindow[];
@@ -69,12 +115,7 @@ export class VectorStore {
     // Compiled here rather than per item: a malformed window throws now instead
     // of quietly matching nothing on every read.
     this.incidentWindows = compileIncidentWindows(options.incidentWindows ?? []);
-    const p =
-      dbPath ||
-      process.env.PRISM_DB_PATH ||
-      (process.env.PRISM_DATA_DIR
-        ? resolve(process.env.PRISM_DATA_DIR, "prism.db")
-        : resolve(process.cwd(), "data", "prism.db"));
+    const p = resolveDbPath(dbPath);
     mkdirSync(resolve(p, ".."), { recursive: true });
     this.db = new Database(p);
     this.db.pragma("busy_timeout = 5000");
@@ -120,10 +161,7 @@ export class VectorStore {
         ).length;
         if (existingDim !== this.dimensions) {
           this.db.close();
-          throw new Error(
-            `dimension mismatch: database has ${existingDim}-dim embeddings but provider uses ${this.dimensions}. ` +
-              `run \`prism re-embed\` to re-embed with current provider, or \`prism reset\` to start fresh.`,
-          );
+          throw dimensionMismatchError(existingDim, this.dimensions);
         }
       }
     } else if (tableCheck && this.dimensions === 0) {
@@ -144,10 +182,7 @@ export class VectorStore {
       // Without a single item, all there is may be the mistyped model of a scan that stopped because of it.
       if (storedModel && storedModel !== this.embeddingModel && this.hasItems()) {
         this.db.close();
-        throw new Error(
-          `embedding model changed from ${storedModel} to ${this.embeddingModel}. ` +
-            `run \`prism re-embed\` to re-embed with current provider, or \`prism reset\` to start fresh.`,
-        );
+        throw embeddingModelChangedError(storedModel, this.embeddingModel);
       }
     }
 
