@@ -60,7 +60,8 @@ export class OperationsGitHub implements Source {
     const result = { data: await response.json(), next, etag: response.headers.get("etag") };
     if (cacheable) {
       const size = Buffer.byteLength(JSON.stringify(result));
-      if (size <= 2 * 1024 * 1024) {
+      // Another worker may have stored the same object while this request was out.
+      if (size <= 2 * 1024 * 1024 && !this.immutable.has(url.href)) {
         // No entry limit: every check walks the same objects in order, so a limit below what the open PRs need
         // evicts each object just before its next read.
         while (this.immutable.size && this.immutableBytes + size > 64 * 1024 * 1024) {

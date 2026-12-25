@@ -111,4 +111,22 @@ describe("Git object cache", () => {
     await read(0);
     expect(request).toHaveBeenCalledTimes(1);
   });
+
+  it("counts an object once when several workers ask for it at the same moment", async () => {
+    const payload = { encoding: "base64", content: "A".repeat(1024 * 1024) };
+    const request = vi.fn(async () => ({
+      status: 200,
+      ok: true,
+      headers: new Headers(),
+      json: async () => payload,
+    }));
+    const source = new OperationsGitHub("fake", request as any) as any;
+    const read = (i: number) => source.getJSON(`${root}/git/blobs/${i.toString(16).padStart(40, "0")}`);
+
+    // 40 MiB in total, but 120 MiB if every worker's copy counted.
+    for (let i = 0; i < 40; i++) await Promise.all([read(i), read(i), read(i)]);
+    request.mockClear();
+    for (let i = 0; i < 40; i++) await read(i);
+    expect(request).not.toHaveBeenCalled();
+  });
 });
