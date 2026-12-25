@@ -252,7 +252,8 @@ export class VectorStore {
       .run(id, Buffer.from(unit.buffer, unit.byteOffset, unit.byteLength));
   }
 
-  upsert(item: StoreItem): void {
+  /** `embedding: null` says the item has none: a vector stored for an earlier text goes, and a scan embeds it again. */
+  upsert(item: Omit<StoreItem, "embedding"> & { embedding: Float32Array | null }): void {
     const id = `${item.repo}:${item.type}:${item.number}`;
 
     this.db
@@ -278,6 +279,7 @@ export class VectorStore {
       );
 
     this.db.prepare("DELETE FROM vec_items WHERE id = ?").run(id);
+    if (item.embedding === null) return;
     const unit = toUnitVector(item.embedding);
     this.db
       .prepare("INSERT INTO vec_items (id, embedding) VALUES (?, ?)")

@@ -5,6 +5,7 @@ import Table from "cli-table3";
 import ora from "ora";
 import { findDuplicateClusters } from "./cluster.js";
 import { getRepos, getVisionDoc, loadConfig, loadEnvConfig, parseRepo } from "./config.js";
+import { createBatchEmbedder } from "./embed-retry.js";
 import {
   createEmbeddingProvider,
   effectiveEmbeddingConfigHash,
@@ -193,8 +194,8 @@ export async function runScan(
   for (const item of allItems) {
     const existing = store.getByNumber(repoFull, item.number);
     if (existing && existing.updatedAt === item.updatedAt) {
-      // Check if embedding actually exists (crash recovery)
-      const hasEmbedding = store.getEmbedding(existing.id);
+      // Check if embedding actually exists (crash recovery). Older versions stored all zeros when it failed.
+      const hasEmbedding = !isZeroVector(store.getEmbedding(existing.id) ?? []);
       if (hasEmbedding) {
         // Unchanged text, but ciStatus/reviewCount/labels/closesIssues drift
         // without bumping updatedAt — keep them current, skip the embedding.
@@ -253,73 +254,44 @@ export async function runScan(
   const embedSpinner = ora(`Embedding ${newItems.length} items...`).start();
   const BATCH_SIZE = config.batch_size || (env.EMBEDDING_PROVIDER === "ollama" ? 50 : 10);
   let embedded = 0;
-  let zeroVectors = 0;
+  const withoutVector: string[] = [];
+  const embedBatch = createBatchEmbedder(embedder, {
+    onWait: (reason) => {
+      embedSpinner.text = `${reason} (${embedded}/${newItems.length})`;
+    },
+  });
 
   for (let i = 0; i < newItems.length; i += BATCH_SIZE) {
     const batch = newItems.slice(i, i + BATCH_SIZE);
     const texts = batch.map((item) => prepareEmbeddingText(item, env.EMBEDDING_MODEL));
-    const embedWithRetry = async (input: string[]): Promise<number[][]> => {
-      for (let attempt = 0; attempt < 3; attempt++) {
-        try {
-          return await embedder.embedBatch(input);
-        } catch (e: any) {
-          const msg = e.message || "";
-          if (msg.includes("429")) {
-            const wait = 60 * (attempt + 1);
-            embedSpinner.text = `Rate limited, waiting ${wait}s... (${embedded}/${newItems.length})`;
-            await new Promise((r) => setTimeout(r, wait * 1000));
-          } else if (attempt < 2) {
-            embedSpinner.text = `Error (${msg.slice(0, 60)}), retry ${attempt + 1}/3... (${embedded}/${newItems.length})`;
-            await new Promise((r) => setTimeout(r, 5000));
-          } else {
-            throw e;
-          }
-        }
-      }
-      throw new Error("unreachable");
-    };
-
-    let embeddings: number[][];
-    try {
-      embeddings = await embedWithRetry(texts);
-    } catch {
-      embedSpinner.text = `Batch failed, trying individually... (${embedded}/${newItems.length})`;
-      embeddings = [];
-      for (const text of texts) {
-        try {
-          const [single] = await embedWithRetry([text]);
-          embeddings.push(single);
-        } catch {
-          embeddings.push(new Array(embedder.dimensions).fill(0));
-        }
-      }
-    }
+    const vectors = await embedBatch(texts).catch((error) => {
+      embedSpinner.fail(
+        `Embedding stopped, ${embedded} of ${newItems.length} items are stored. Run \`prism scan\` again for the rest.`,
+      );
+      throw error;
+    });
 
     for (let j = 0; j < batch.length; j++) {
       const item = batch[j];
-      const embedding = new Float32Array(embeddings[j]);
-
-      // Detect zero-vector failures
-      const isZero = embedding.every((v) => v === 0);
-      if (isZero) zeroVectors++;
+      const vector = vectors[j];
+      if (!vector) withoutVector.push(`#${item.number}`);
 
       const existing = store.getByNumber(repoFull, item.number);
       const metadata = preserveItemMetadata(itemMetadata(item), existing?.metadata);
 
-      const storeItem: StoreItem = {
+      // Per-item commit — crash-safe, already-embedded items persist
+      store.upsert({
         id: `${repoFull}:${item.type}:${item.number}`,
         type: item.type,
         number: item.number,
         repo: repoFull,
         title: item.title,
         bodySnippet: item.body.slice(0, STORED_BODY_SNIPPET_MAX_CHARS),
-        embedding,
+        embedding: vector && new Float32Array(vector),
         metadata,
         createdAt: item.createdAt,
         updatedAt: item.updatedAt,
-      };
-      // Per-item commit — crash-safe, already-embedded items persist
-      store.upsert(storeItem);
+      });
     }
 
     embedded += batch.length;
@@ -330,9 +302,11 @@ export async function runScan(
 
   store.setMeta("last_embed_date", new Date().toISOString());
 
-  let embedMsg = `Embedded ${newItems.length} new items (${skipped} unchanged, ${allItems.length} total)`;
-  if (zeroVectors > 0) {
-    embedMsg += chalk.yellow(` (${zeroVectors} failed with zero vectors — excluded from clustering)`);
+  let embedMsg = `Embedded ${newItems.length - withoutVector.length} new items (${skipped} unchanged, ${allItems.length} total)`;
+  if (withoutVector.length > 0) {
+    const named = withoutVector.slice(0, 10).join(", ");
+    const more = withoutVector.length > 10 ? ` and ${withoutVector.length - 10} more` : "";
+    embedMsg += chalk.yellow(` (no vector for ${named}${more}: left out of clustering, the next scan tries again)`);
   }
   embedSpinner.succeed(embedMsg);
 

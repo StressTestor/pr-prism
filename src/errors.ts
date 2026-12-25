@@ -1,6 +1,9 @@
 import chalk from "chalk";
 
 export class ProviderError extends Error {
+  /** How long the provider asked to wait, if it sent a retry-after header. */
+  retryAfterMs?: number;
+
   constructor(
     public provider: string,
     public reason: string,
@@ -16,7 +19,7 @@ export class ProviderError extends Error {
   }
 }
 
-interface ProviderErrorOptions {
+export interface ProviderErrorOptions {
   apiKeyEnvVar?: string;
   secrets?: Array<string | undefined>;
 }
@@ -110,6 +113,14 @@ export function classifyFetchError(provider: string, err: any, opts?: ProviderEr
   }
 
   return new ProviderError(provider, msg, "Check your configuration and try again");
+}
+
+/** Reads a retry-after header, which holds either seconds or an HTTP date. */
+export function parseRetryAfter(value: string | null | undefined): number | undefined {
+  if (!value) return undefined;
+  const seconds = Number(value);
+  const ms = Number.isNaN(seconds) ? Date.parse(value) - Date.now() : seconds * 1000;
+  return Number.isFinite(ms) ? Math.max(0, ms) : undefined;
 }
 
 export function formatZodError(error: unknown): string {
