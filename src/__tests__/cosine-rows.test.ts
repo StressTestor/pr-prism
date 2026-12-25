@@ -208,11 +208,31 @@ describe("the kernel's bytes", () => {
   });
 });
 
+it.each([true, false])("stops after the rows asked for, with the bits of a full pass (wasm: %s)", (wasm) => {
+  const vectors = hostileVectors(70, 9, 3);
+  const visit = (rows?: number) => {
+    const seen: number[][] = [];
+    createCosineRows({ wasm })(
+      vectors,
+      (i, sims, base) => seen.push([...sims.subarray(base + i + 1, base + vectors.length)]),
+      rows,
+    );
+    return seen;
+  };
+  const all = visit();
+  expect(all).toHaveLength(70);
+  for (const rows of [0, 1, 5, 6, 23, 24, 25, 48, 69, 70]) expect(visit(rows)).toEqual(all.slice(0, rows));
+});
+
 it("findDuplicateClusters runs on the kernel, for the pairs and for the statistics of a large cluster", () => {
   const item = { repo: "a/b", type: "pr", author: "someone", title: "" };
   const items = Array.from({ length: 60 }, (_, number) => ({ ...item, number }) as PRItem);
   const embeddings = new Map(items.map((item) => [`a/b:pr:${item.number}`, Float32Array.of(1, item.number / 1000)]));
-  const store = { getAllEmbeddings: () => embeddings } as unknown as VectorStore;
+  const store = {
+    getAllEmbeddings: () => embeddings,
+    getClusterEdges: () => undefined,
+    saveClusterEdges: () => {},
+  } as unknown as VectorStore;
   expect(findDuplicateClusters(store, items, { threshold: 0.85, repo: "a/b" })).toHaveLength(1);
   expect(enginesUsed).toEqual(["wasm", "wasm"]);
 });

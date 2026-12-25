@@ -1,5 +1,6 @@
 import { isBotAuthor } from "./bots.js";
 import { selectCanonical } from "./canonical.js";
+import { thresholdNeighbours } from "./cluster-edges.js";
 import { DEFAULT_SCORING_WEIGHTS } from "./config.js";
 import { createCosineRows } from "./cosine-rows.js";
 import { normalizeDescriptionQuality, normalizeDiffSize } from "./scorer.js";
@@ -130,15 +131,7 @@ export function findDuplicateClusters(store: VectorStore, items: PRItem[], opts:
   // From here on an item is its index in `ids` and `vectors`. Rows arrive in
   // order, so every neighbour list is ascending.
   const cosineRows = createCosineRows();
-  const neighbours: number[][] = vectors.map(() => []);
-  cosineRows(vectors, (i, sims, base) => {
-    for (let j = i + 1; j < vectors.length; j++) {
-      if (sims[base + j] >= opts.threshold) {
-        neighbours[i].push(j);
-        neighbours[j].push(i);
-      }
-    }
-  });
+  const neighbours = thresholdNeighbours(store, repos, vectors, opts.threshold, cosineRows);
 
   const clusters: Cluster[] = [];
 
