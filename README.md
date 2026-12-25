@@ -116,7 +116,7 @@ it reads everything again, and says why, when:
 
 with `--since`, `--state` or `--rest` it reads the whole range you asked for every time.
 
-`prism triage` scans the same way. to force a full pass there, run `prism scan --full` first. the github action starts with an empty database and reads everything, unless you keep its `data` folder between runs. drop that folder to force a full pass.
+`prism triage` scans the same way. to force a full pass there, run `prism scan --full` first. the github action starts with an empty database and reads everything, unless you set [`keep-database`](#github-action).
 
 some things wait for the next full pass:
 
@@ -330,7 +330,7 @@ on:
   pull_request:
     types: [opened, reopened]
   schedule:
-    - cron: '0 0 * * 1'  # weekly full scan
+    - cron: '0 0 * * *'  # daily, keeps the database current
 
 jobs:
   triage:
@@ -340,16 +340,23 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - uses: StressTestor/pr-prism@main
+      - uses: StressTestor/pr-prism/action@main
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           embedding-provider: jina
           embedding-api-key: ${{ secrets.JINA_API_KEY }}
+          keep-database: true
 ```
 
 > **Node.js runtime requirement**: pr-prism requires Node.js >= 22.0.0 (Node 22 or 24 LTS recommended). Workflows invoking the composite GitHub Action must include `actions/setup-node@v4` with `node-version: 22` to ensure a compatible runtime.
 
 on pull_request events, prism checks if the new PR is a duplicate and comments with matches. on schedule, it does a full triage scan.
+
+with `keep-database: true` the database stays in the github actions cache, and a run embeds only what is new or changed. without it every run embeds the whole repo again. good to know before you turn it on:
+
+- runs on pull requests only read the cache. the scheduled run on your default branch fills it, so you need one. github drops caches nobody used for 7 days
+- items that closed since the last run stay in the database, as they do on your own machine, so a comment can name a closed duplicate
+- another prism version, embedding provider or model starts a new database. to start over yourself, delete the `prism-triage-db-` caches under actions > caches
 
 ## docker
 
