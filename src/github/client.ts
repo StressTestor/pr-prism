@@ -61,6 +61,13 @@ export class GitHubClient {
     return this.rateLimiter.get();
   }
 
+  /** Asks GitHub for the hourly budget. The question is free, also when nothing is left. One try of at most 5 s. */
+  async checkRateLimit(): Promise<RateLimitInfo> {
+    const { data } = await this.octokit.rest.rateLimit.get({ request: { signal: AbortSignal.timeout(5000) } });
+    const { remaining, limit, reset } = data.resources.core;
+    return { remaining, limit, resetAt: new Date(reset * 1000) };
+  }
+
   private get context(): GitHubContext {
     const self = this;
     return {

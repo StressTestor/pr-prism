@@ -52,8 +52,7 @@ export function registerStatsCommand(program: Command): void {
         const { owner, repo } = parseRepo(repos[0]);
         const github = new GitHubClient(env.GITHUB_TOKEN, owner, repo);
         try {
-          await github.fetchPRs({ maxItems: 1 });
-          const rl = github.getRateLimit();
+          const rl = await github.checkRateLimit();
           const resetIn = Math.max(0, Math.ceil((rl.resetAt.getTime() - Date.now()) / 60000));
           console.log(`  API:        ${rl.remaining}/${rl.limit} remaining (resets in ${resetIn}min)`);
         } catch {
