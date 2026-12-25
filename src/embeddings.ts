@@ -8,6 +8,8 @@ export interface ProviderConfig {
   model: string;
   baseUrl?: string;
   dimensions?: number;
+  /** Aborts the provider's requests. Without one a request waits as long as fetch does. */
+  signal?: AbortSignal;
 }
 
 interface OpenAIEmbeddingCapability {
@@ -81,12 +83,14 @@ class OpenAIEmbeddings implements EmbeddingProvider {
   private model: string;
   private baseUrl: string;
   private requestedDimensions?: number;
+  private signal?: AbortSignal;
   dimensions: number;
 
   constructor(config: ProviderConfig, options?: { defaultDimensions?: number; sendDimensions?: boolean }) {
     if (!config.apiKey) throw new Error("EMBEDDING_API_KEY required for OpenAI");
     this.apiKey = config.apiKey;
     this.model = config.model;
+    this.signal = config.signal;
     this.baseUrl = normalizeHttpBaseUrl(config.baseUrl || "https://api.openai.com/v1");
     const dimensions =
       config.dimensions ?? OPENAI_MODEL_CAPABILITIES[config.model]?.nativeDimensions ?? options?.defaultDimensions;
@@ -130,6 +134,7 @@ class OpenAIEmbeddings implements EmbeddingProvider {
           model: this.model,
           ...(this.requestedDimensions === undefined ? {} : { dimensions: this.requestedDimensions }),
         }),
+        ...(this.signal && { signal: this.signal }),
       });
     } catch (err: any) {
       throw classifyFetchError("OpenAI Embeddings", err, {
@@ -187,6 +192,7 @@ class KimiEmbeddings implements EmbeddingProvider {
         apiKey: config.apiKey,
         model: config.model,
         baseUrl: "https://api.moonshot.cn/v1",
+        signal: config.signal,
       },
       { defaultDimensions: 1024, sendDimensions: false },
     );
@@ -203,11 +209,13 @@ class KimiEmbeddings implements EmbeddingProvider {
 class OllamaEmbeddings implements EmbeddingProvider {
   private model: string;
   private baseUrl: string;
+  private signal?: AbortSignal;
   dimensions = 0; // set by init()
   private initialized = false;
 
   constructor(config: ProviderConfig) {
     this.model = config.model || "nomic-embed-text";
+    this.signal = config.signal;
     this.baseUrl = normalizeHttpBaseUrl(config.baseUrl || "http://localhost:11434");
   }
 
@@ -230,6 +238,7 @@ class OllamaEmbeddings implements EmbeddingProvider {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ model: this.model, input: texts }),
+        ...(this.signal && { signal: this.signal }),
       });
     } catch (err: any) {
       throw classifyFetchError("Ollama", err);
@@ -286,12 +295,14 @@ class OllamaEmbeddings implements EmbeddingProvider {
 class VoyageEmbeddings implements EmbeddingProvider {
   private apiKey: string;
   private model: string;
+  private signal?: AbortSignal;
   dimensions = 1024;
 
   constructor(config: ProviderConfig) {
     if (!config.apiKey) throw new Error("EMBEDDING_API_KEY required for VoyageAI");
     this.apiKey = config.apiKey;
     this.model = config.model || "voyage-2";
+    this.signal = config.signal;
   }
 
   async embed(text: string): Promise<number[]> {
@@ -309,6 +320,7 @@ class VoyageEmbeddings implements EmbeddingProvider {
           Authorization: `Bearer ${this.apiKey}`,
         },
         body: JSON.stringify({ input: texts, model: this.model }),
+        ...(this.signal && { signal: this.signal }),
       });
     } catch (err: any) {
       throw classifyFetchError("VoyageAI", err, { apiKeyEnvVar: "EMBEDDING_API_KEY" });
@@ -343,6 +355,7 @@ class JinaEmbeddings implements EmbeddingProvider {
         apiKey: config.apiKey,
         baseUrl: "https://api.jina.ai/v1",
         model: config.model || "jina-embeddings-v3",
+        signal: config.signal,
       },
       { defaultDimensions: 1024, sendDimensions: false },
     );
