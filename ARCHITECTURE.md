@@ -144,6 +144,8 @@ reinterpret the scan store:
 | `review-queue.sqlite` (`PRISM_QUEUE_DB_PATH`) | `review-queue.ts` | `review_jobs`, `account_leases`, `review_checkpoints`, `account_usage_ledger` |
 | `review-operations-v5.sqlite` (`--operations-db`) | `review-operations/store.ts` | `v5_jobs`, `v5_current`, `v5_runs`, `v5_attempts`, `v5_leases`, `v5_sync`, `v5_events`, `v5_attempt_accounts`, `v5_control`, `v5_run_scope` |
 
+the v5 lookups by job and state use `v5_attempts_incomplete`, a partial index over attempts that did not complete. a writable open adds it to older files (no schema version bump), and read-only opens work without it. keep it partial: an index over every attempt changes the row order that status and draft exports show.
+
 ## commands
 
 ```bash

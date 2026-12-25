@@ -33,6 +33,20 @@ export const RESUMABLE_PARTIAL_REASONS = [
   "github_cooldown",
 ] as const;
 const resumableSql = RESUMABLE_PARTIAL_REASONS.map((r) => `'${r}'`).join(",");
+// What a snapshot keeps of one job's evidence. The evidence can be megabytes per item, so the parsed object is
+// dropped as soon as these facts are read. Batches are hashed only on request; otherwise they are null.
+function readFacts(j: Job, withBatches: boolean) {
+  const e: Evidence = JSON.parse(j.evidence);
+  return {
+    open: e.state === "open",
+    inventoryOnly: Boolean(e.inventoryOnly),
+    // Mirrors checkpoint(): completed batches count for every version of the item with the same head/base.
+    revision: JSON.stringify([j.number, e.head ?? null, e.base ?? null]),
+    rateLimit: e.health ? { remaining: e.health.remaining, reset: e.health.reset } : null,
+    effectiveState: j.state === "completed_current" && coverageProblems(e).length ? "partial" : j.state,
+    batches: withBatches ? batches(e).map((b) => ({ hash: b.hash, length: b.text.length })) : null,
+  };
+}
 export class OperationsStore {
   readonly db: Database.Database;
   constructor(file: string, readonly = false) {
@@ -54,11 +68,15 @@ export class OperationsStore {
         this.db.prepare("VACUUM INTO ?").run(`${file}.v${version}-${randomUUID()}.backup`);
       this.db.pragma("journal_mode = WAL");
       this.db.pragma("synchronous = FULL");
+      // v5_attempts_incomplete is partial on purpose: status, checkpoints and draft exports list attempts in
+      // insertion order, and an index covering every attempt would change that order. SQLite only matches the
+      // lookups to it while the predicate is spelled with OR; the same list written with IN is never used.
       this.db.exec(`CREATE TABLE IF NOT EXISTS v5_jobs(id TEXT PRIMARY KEY, repo TEXT, kind TEXT, number INTEGER, fingerprint TEXT, evidence TEXT, state TEXT, reason TEXT, owner TEXT, expires INTEGER);
         CREATE INDEX IF NOT EXISTS v5_jobs_identity ON v5_jobs(repo,kind,number);
         CREATE TABLE IF NOT EXISTS v5_current(repo TEXT,kind TEXT,number INTEGER,id TEXT,PRIMARY KEY(repo,kind,number));
         CREATE TABLE IF NOT EXISTS v5_runs(id TEXT PRIMARY KEY, budget INTEGER NOT NULL, spent INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS v5_attempts(id TEXT PRIMARY KEY, run TEXT, job TEXT, account TEXT, model TEXT, batch INTEGER, batch_hash TEXT, state TEXT, result TEXT, started INTEGER, finished INTEGER, latency REAL, spend REAL);
+        CREATE INDEX IF NOT EXISTS v5_attempts_incomplete ON v5_attempts(state,job) WHERE state='attempted' OR state='uncertain' OR state='failed';
         CREATE TABLE IF NOT EXISTS v5_leases(account TEXT PRIMARY KEY, owner TEXT, expires INTEGER);
         CREATE TABLE IF NOT EXISTS v5_sync(repo TEXT, kind TEXT, value TEXT, PRIMARY KEY(repo,kind));
         CREATE TABLE IF NOT EXISTS v5_events(id INTEGER PRIMARY KEY, job TEXT, kind TEXT, observed INTEGER, value TEXT);
@@ -413,13 +431,6 @@ export class OperationsStore {
       ),
     );
     const current = jobs.filter((j) => currentIds.has(j.id));
-    const counts: Record<string, number> = {};
-    const effectiveState = (j: Job) =>
-      j.state === "completed_current" && coverageProblems(JSON.parse(j.evidence)).length ? "partial" : j.state;
-    for (const j of current) {
-      const state = effectiveState(j);
-      counts[state] = (counts[state] ?? 0) + 1;
-    }
     const attempts = this.db
       .prepare(
         "SELECT a.* FROM v5_attempts a JOIN v5_jobs j ON j.id=a.job WHERE j.repo=? AND j.kind=? ORDER BY started DESC",
@@ -431,27 +442,38 @@ export class OperationsStore {
         j.state === "active" ||
         (j.state === "partial" && (RESUMABLE_PARTIAL_REASONS as readonly string[]).includes(j.reason ?? "")),
     );
-    // Mirrors checkpoint(): completed batches count for every version of the item with the same head/base.
-    const revisions = new Map<string, string>();
-    const contentKey = (j: Job, batchHash: string) => {
-      let revision = revisions.get(j.id);
-      if (revision === undefined) {
-        const e: Evidence = JSON.parse(j.evidence);
-        revision = JSON.stringify([j.number, e.head ?? null, e.base ?? null]);
-        revisions.set(j.id, revision);
+    const timings = attempts.filter((a) => a.state === "completed" && a.latency > 0);
+    const recent = timings.filter((a) => a.finished >= Date.now() - 3600000);
+    const duration =
+      recent.length >= 3
+        ? (Math.max(...recent.map((a) => a.finished)) - Math.min(...recent.map((a) => a.started))) / 1000
+        : 0;
+    // Every job whose batches are read below has to be listed here, because its evidence is parsed only once.
+    const batchesNeeded = new Set([...known, ...current.filter((j) => j.owner)].map((j) => j.id));
+    if (duration > 0) for (const a of recent) batchesNeeded.add(a.job);
+    const facts = new Map<string, ReturnType<typeof readFacts>>();
+    const factsOf = (j: Job) => {
+      let f = facts.get(j.id);
+      if (!f) {
+        f = readFacts(j, batchesNeeded.has(j.id));
+        facts.set(j.id, f);
       }
-      return `${revision}\u0000${batchHash}`;
+      return f;
     };
+    const counts: Record<string, number> = {};
+    for (const j of current) {
+      const state = factsOf(j).effectiveState;
+      counts[state] = (counts[state] ?? 0) + 1;
+    }
+    const contentKey = (j: Job, batchHash: string) => `${factsOf(j).revision}\u0000${batchHash}`;
     const jobById = new Map(jobs.map((j) => [j.id, j]));
     const reviewed = new Set(
       attempts
         .filter((a) => a.state === "completed" && jobById.has(a.job))
         .map((a) => contentKey(jobById.get(a.job)!, a.batch_hash)),
     );
-    const unreviewed = (j: Job) => batches(JSON.parse(j.evidence)).filter((b) => !reviewed.has(contentKey(j, b.hash)));
-    const minimumBatches = known.reduce((n, j) => n + unreviewed(j).length, 0);
+    const remaining = known.flatMap((j) => factsOf(j).batches!.filter((b) => !reviewed.has(contentKey(j, b.hash))));
     const historicalStale = jobs.filter((j) => j.state === "stale").length;
-    const timings = attempts.filter((a) => a.state === "completed" && a.latency > 0);
 
     const hasScopes = Boolean(this.db.prepare("SELECT 1 FROM sqlite_master WHERE name='v5_run_scope'").get());
     const runIds = new Set(attempts.map((a) => a.run));
@@ -463,23 +485,13 @@ export class OperationsStore {
     const runs = (this.db.prepare("SELECT * FROM v5_runs ORDER BY rowid DESC").all() as any[]).filter((r) =>
       runIds.has(r.id),
     );
-    const recent = timings.filter((a) => a.finished >= Date.now() - 3600000);
     const batchLength = (a: any) => {
-      const j = jobs.find((j) => j.id === a.job);
-      return j ? (batches(JSON.parse(j.evidence))[a.batch]?.text.length ?? 0) : 0;
+      const j = jobById.get(a.job);
+      return j ? (factsOf(j).batches![a.batch]?.length ?? 0) : 0;
     };
-    const duration =
-      recent.length >= 3
-        ? (Math.max(...recent.map((a) => a.finished)) - Math.min(...recent.map((a) => a.started))) / 1000
-        : 0;
     const charRate = duration > 0 ? recent.reduce((n, a) => n + batchLength(a), 0) / duration : 0;
-    const remaining = known.flatMap(unreviewed);
-    const inventoryKnown = current.filter((j) => {
-      const e: Evidence = JSON.parse(j.evidence);
-      return e.state === "open" && e.inventoryOnly;
-    }).length;
-    const seconds =
-      !inventoryKnown && charRate > 0 ? remaining.reduce((n, b) => n + b.text.length, 0) / charRate : null;
+    const inventoryKnown = current.filter((j) => factsOf(j).open && factsOf(j).inventoryOnly).length;
+    const seconds = !inventoryKnown && charRate > 0 ? remaining.reduce((n, b) => n + b.length, 0) / charRate : null;
     const activeRuns = runs.filter((r) => r.state === "running");
     const remainingBudget = (activeRuns.length ? activeRuns : runs.slice(0, 1)).reduce(
       (n, r) => n + Math.max(0, r.budget - r.spent),
@@ -487,11 +499,11 @@ export class OperationsStore {
     );
     const bounded =
       !inventoryKnown && charRate > 0
-        ? remaining.slice(0, remainingBudget).reduce((n, b) => n + b.text.length, 0) / charRate
+        ? remaining.slice(0, remainingBudget).reduce((n, b) => n + b.length, 0) / charRate
         : null;
     const staleItems = current.filter(
       (j) =>
-        effectiveState(j) !== "completed_current" &&
+        factsOf(j).effectiveState !== "completed_current" &&
         jobs.some((old) => old.number === j.number && old.state === "stale"),
     ).length;
     const sync = this.db.prepare("SELECT value FROM v5_sync WHERE repo=? AND kind=?").get(repo, kind) as
@@ -502,9 +514,8 @@ export class OperationsStore {
       type: kind,
       historicalStale,
       staleItems,
-      missingCurrent: current.filter(
-        (j) => JSON.parse(j.evidence).state === "open" && effectiveState(j) !== "completed_current",
-      ).length,
+      missingCurrent: current.filter((j) => factsOf(j).open && factsOf(j).effectiveState !== "completed_current")
+        .length,
       throughput: {
         completedBatchesPerMinute: duration > 0 ? (recent.length / duration) * 60 : null,
         evidenceCharsPerSecond: charRate || null,
@@ -523,14 +534,14 @@ export class OperationsStore {
       inventoryKnown,
       evidenceFreshness:
         "Full evidence is current only at its last authoritative observation; inventory does not verify conversations",
-      totalOpen: current.filter((j) => JSON.parse(j.evidence).state === "open").length,
+      totalOpen: current.filter((j) => factsOf(j).open).length,
       counts,
       eligible: known.length,
       skipped: counts.completed_current ?? 0,
       externallyHandled: counts.externally_resolved ?? 0,
       inProgress: counts.active ?? 0,
       blocked: counts.blocked ?? 0,
-      estimatedMinimumEvidenceBatches: minimumBatches,
+      estimatedMinimumEvidenceBatches: remaining.length,
       active: current
         .filter((j) => j.owner)
         .map((j) => {
@@ -541,16 +552,13 @@ export class OperationsStore {
             state: j.state,
             account: a?.account ?? null,
             batch: a ? a.batch + 1 : null,
-            totalBatches: batches(JSON.parse(j.evidence)).length,
+            totalBatches: factsOf(j).batches!.length,
             leaseExpired: j.expires! <= Date.now(),
           };
         }),
       workers: this.db.prepare("SELECT account,expires FROM v5_leases WHERE expires>?").all(Date.now()),
       runs,
-      rateLimit: (() => {
-        const h = current.map((j) => JSON.parse(j.evidence)).find((e) => e.health)?.health;
-        return h ? { remaining: h.remaining, reset: h.reset } : null;
-      })(),
+      rateLimit: current.map((j) => factsOf(j).rateLimit).find((limit) => limit) ?? null,
       recentEvents: this.db
         .prepare(
           "SELECT e.kind,e.observed,e.value FROM v5_events e JOIN v5_jobs j ON e.job=j.id WHERE j.repo=? AND j.kind=? AND e.kind!='remote_observation' ORDER BY e.id DESC LIMIT 10",
