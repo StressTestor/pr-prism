@@ -336,3 +336,42 @@ describe("generic OpenAI-compatible embeddings", () => {
     expect(message).not.toContain(secret);
   });
 });
+
+describe("abort signal", () => {
+  const providers = [
+    { provider: "openai", model: "custom", dimensions: 2 },
+    { provider: "kimi", model: "moonshot-embed" },
+    { provider: "jina", model: "jina-embeddings-v3" },
+    { provider: "voyageai", model: "voyage-2" },
+    { provider: "ollama", model: "nomic-embed-text" },
+  ];
+
+  /** Answers every provider's response format with vectors of the size it expects. */
+  function healthyFetch(dimensions: number) {
+    const embedding = new Array(dimensions).fill(0.25);
+    return mockResponse({ data: [{ index: 0, embedding }], embeddings: [embedding] });
+  }
+
+  it.each(providers)("hands the $provider request the caller's signal", async (config) => {
+    const fetchMock = healthyFetch(config.dimensions ?? 1024);
+    vi.stubGlobal("fetch", fetchMock);
+    const { signal } = new AbortController();
+
+    const embedder = await createEmbeddingProvider({ ...config, apiKey: "key", signal });
+    await embedder.embed("probe");
+
+    expect(fetchMock.mock.calls.length).toBeGreaterThan(0);
+    for (const [, init] of fetchMock.mock.calls) expect(init.signal).toBe(signal);
+  });
+
+  it.each(providers)("sends the $provider request without a signal unless one is given", async (config) => {
+    const fetchMock = healthyFetch(config.dimensions ?? 1024);
+    vi.stubGlobal("fetch", fetchMock);
+
+    const embedder = await createEmbeddingProvider({ ...config, apiKey: "key" });
+    await embedder.embed("probe");
+
+    expect(fetchMock.mock.calls.length).toBeGreaterThan(0);
+    for (const [, init] of fetchMock.mock.calls) expect(Object.keys(init)).toEqual(["method", "headers", "body"]);
+  });
+});

@@ -34,6 +34,7 @@ src/                    # CLI tool (published to npm as prism-triage)
     formatting/         # terminal + markdown renderers for reviews, reports, maintainer worklists
     shared/             # data-dir/db path resolution (PRISM_DATA_DIR, PRISM_DB_PATH, ...), prompts, flag validation
   init.ts               # `prism init` logic: git-remote repo detect/inject + post-init verify (testable, extracted from cli)
+  doctor.ts             # GitHub and embedding probes for `doctor` and `init`, outside the scan's retry loop: GitHub gets one quick retry and 10 s, hosted embedding APIs 20 s, ollama and custom endpoints 180 s (first request may load the model)
   pipeline.ts           # orchestrates scan -> embed -> cluster -> score -> vision -> review
   github.ts             # compatibility facade re-exporting the github/ modules (keeps the pre-v5 import path)
   github/
