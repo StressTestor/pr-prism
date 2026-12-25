@@ -72,7 +72,7 @@ src/                    # CLI tool (published to npm as prism-triage)
   housekeeping.ts       # editable markdown manifest: tracker + paste-ready close checklist + loose-as-buckets (no auto-writes)
   vision.ts             # chunked vision doc embedding, alignment scoring
   reviewer.ts           # multi-provider LLM review
-  labels.ts             # GitHub label management with rate limiting
+  labels.ts             # label runs: asks GitHub which items already carry each label (Link cursors, any state) and sends only what is missing, one request per item, serial with a 200 ms pause. an item is skipped only if GitHub just returned it with that label; what a failed listing did not return is sent
   write-gate.ts         # one dry-run-by-default gate every GitHub mutation funnels through (read-only ethos)
   benchmark.ts          # embedding provider benchmark tool (--out per-run results + cluster membership)
   bots.ts               # bot-author detection; excluded from clustering by default

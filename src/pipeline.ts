@@ -12,7 +12,7 @@ import {
   prepareEmbeddingText,
 } from "./embeddings.js";
 import { GitHubClient } from "./github.js";
-import { applyLabelActions, ensureLabelsExist, type LabelAction } from "./labels.js";
+import { applyLabelActions, ensureLabelsExist, type LabelAction, labelSummary } from "./labels.js";
 import { itemMetadata, preserveItemMetadata } from "./metadata.js";
 import { classifyClusterRelation } from "./relations.js";
 import { escapeTableCell, sanitizeTitle } from "./sanitize.js";
@@ -457,9 +457,8 @@ export async function runDupes(
       });
     }
 
-    const applied = await applyLabelActions(github, actions, opts.dryRun);
-    const verb = opts.dryRun ? "Would apply" : "Applied";
-    console.log(chalk.green(`\n${verb} ${applied.length} labels`));
+    const sent = await applyLabelActions(github, actions, opts.dryRun);
+    console.log(chalk.green(`\n${labelSummary(actions.length, sent.length, opts.dryRun)}`));
   }
 
   return clusters;
@@ -589,9 +588,8 @@ export async function runDupesMulti(
       }
 
       if (actions.length > 0) {
-        const applied = await applyLabelActions(github, actions, opts.dryRun);
-        const verb = opts.dryRun ? "Would apply" : "Applied";
-        console.log(chalk.green(`\n${verb} ${applied.length} labels on ${repoStr}`));
+        const sent = await applyLabelActions(github, actions, opts.dryRun);
+        console.log(chalk.green(`\n${labelSummary(actions.length, sent.length, opts.dryRun, repoStr)}`));
       }
     }
   }
@@ -832,8 +830,8 @@ export async function runVision(
       reason: `Vision score: ${s.score.toFixed(2)} → ${s.classification}`,
     }));
 
-    await applyLabelActions(labelGithub, actions, opts.dryRun);
-    console.log(chalk.green(`\n${opts.dryRun ? "Would apply" : "Applied"} ${actions.length} labels`));
+    const sent = await applyLabelActions(labelGithub, actions, opts.dryRun);
+    console.log(chalk.green(`\n${labelSummary(actions.length, sent.length, opts.dryRun)}`));
   }
 
   return scores;
