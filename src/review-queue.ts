@@ -212,6 +212,7 @@ export interface AccountUsageSummary {
  */
 export class DurableReviewQueue {
   private db: Database.Database;
+  private statements = new Map<string, Database.Statement>();
 
   /**
    * Open an existing queue database read-only, for inspection such as --dry-run.
@@ -355,6 +356,19 @@ export class DurableReviewQueue {
   }
 
   /**
+   * Compile a statement once and keep it, for SQL that a batch runs once per job. Compiled
+   * statements hold memory outside the JS heap, which a long batch piles up before it is freed.
+   */
+  private statement(sql: string): Database.Statement {
+    let statement = this.statements.get(sql);
+    if (!statement) {
+      statement = this.db.prepare(sql);
+      this.statements.set(sql, statement);
+    }
+    return statement;
+  }
+
+  /**
    * Enqueue a review job.
    * If a valid checkpoint already exists for (repo, itemType, itemNumber, inputFingerprint, promptSchemaVersion),
    * the job is inserted/updated as 'completed' and returns checkpointReused: true.
@@ -368,9 +382,9 @@ export class DurableReviewQueue {
       const payloadJson = typeof job.payload === "string" ? job.payload : JSON.stringify(job.payload);
       const maxAttempts = job.maxAttempts ?? 3;
 
-      const existingCheckpoint = this.db
-        .prepare("SELECT * FROM review_checkpoints WHERE checkpoint_key = ?")
-        .get(checkpointKey) as ReviewCheckpointRecord | undefined;
+      const existingCheckpoint = this.statement("SELECT * FROM review_checkpoints WHERE checkpoint_key = ?").get(
+        checkpointKey,
+      ) as ReviewCheckpointRecord | undefined;
 
       const isCheckpointValid = Boolean(
         existingCheckpoint &&
@@ -381,35 +395,32 @@ export class DurableReviewQueue {
       );
 
       if (isCheckpointValid) {
-        const existingJob = this.db.prepare("SELECT * FROM review_jobs WHERE job_id = ?").get(jobId) as
+        const existingJob = this.statement("SELECT * FROM review_jobs WHERE job_id = ?").get(jobId) as
           | ReviewJobRecord
           | undefined;
 
         if (existingJob) {
-          this.db
-            .prepare(`
+          this.statement(`
               UPDATE review_jobs
               SET repo = ?, item_type = ?, item_number = ?, title = ?, priority_band = ?, priority_score = ?,
                   input_fingerprint = ?, prompt_schema_version = ?, payload_json = ?, status = 'completed',
                   claimed_by_account = NULL, lease_id = NULL, lease_expires_at = NULL, updated_at = ?
               WHERE job_id = ?
-            `)
-            .run(
-              job.repo,
-              job.itemType,
-              job.itemNumber,
-              job.title,
-              job.priorityBand,
-              job.priorityScore,
-              job.inputFingerprint,
-              job.promptSchemaVersion,
-              payloadJson,
-              isoNow,
-              jobId,
-            );
+            `).run(
+            job.repo,
+            job.itemType,
+            job.itemNumber,
+            job.title,
+            job.priorityBand,
+            job.priorityScore,
+            job.inputFingerprint,
+            job.promptSchemaVersion,
+            payloadJson,
+            isoNow,
+            jobId,
+          );
         } else {
-          this.db
-            .prepare(`
+          this.statement(`
               INSERT INTO review_jobs (
                 job_id, repo, item_type, item_number, title, priority_band, priority_score,
                 input_fingerprint, prompt_schema_version, payload_json, status,
@@ -421,46 +432,7 @@ export class DurableReviewQueue {
                 NULL, NULL, NULL, 0, ?,
                 NULL, NULL, '[]', ?, ?
               )
-            `)
-            .run(
-              jobId,
-              job.repo,
-              job.itemType,
-              job.itemNumber,
-              job.title,
-              job.priorityBand,
-              job.priorityScore,
-              job.inputFingerprint,
-              job.promptSchemaVersion,
-              payloadJson,
-              maxAttempts,
-              isoNow,
-              isoNow,
-            );
-        }
-        return { jobId, status: "completed", checkpointReused: true };
-      }
-
-      const existingJob = this.db.prepare("SELECT * FROM review_jobs WHERE job_id = ?").get(jobId) as
-        | ReviewJobRecord
-        | undefined;
-
-      if (!existingJob) {
-        this.db
-          .prepare(`
-            INSERT INTO review_jobs (
-              job_id, repo, item_type, item_number, title, priority_band, priority_score,
-              input_fingerprint, prompt_schema_version, payload_json, status,
-              claimed_by_account, lease_id, lease_expires_at, attempts, max_attempts,
-              last_error, last_error_code, failed_accounts_json, created_at, updated_at
-            ) VALUES (
-              ?, ?, ?, ?, ?, ?, ?,
-              ?, ?, ?, 'queued',
-              NULL, NULL, NULL, 0, ?,
-              NULL, NULL, '[]', ?, ?
-            )
-          `)
-          .run(
+            `).run(
             jobId,
             job.repo,
             job.itemType,
@@ -475,6 +447,42 @@ export class DurableReviewQueue {
             isoNow,
             isoNow,
           );
+        }
+        return { jobId, status: "completed", checkpointReused: true };
+      }
+
+      const existingJob = this.statement("SELECT * FROM review_jobs WHERE job_id = ?").get(jobId) as
+        | ReviewJobRecord
+        | undefined;
+
+      if (!existingJob) {
+        this.statement(`
+            INSERT INTO review_jobs (
+              job_id, repo, item_type, item_number, title, priority_band, priority_score,
+              input_fingerprint, prompt_schema_version, payload_json, status,
+              claimed_by_account, lease_id, lease_expires_at, attempts, max_attempts,
+              last_error, last_error_code, failed_accounts_json, created_at, updated_at
+            ) VALUES (
+              ?, ?, ?, ?, ?, ?, ?,
+              ?, ?, ?, 'queued',
+              NULL, NULL, NULL, 0, ?,
+              NULL, NULL, '[]', ?, ?
+            )
+          `).run(
+          jobId,
+          job.repo,
+          job.itemType,
+          job.itemNumber,
+          job.title,
+          job.priorityBand,
+          job.priorityScore,
+          job.inputFingerprint,
+          job.promptSchemaVersion,
+          payloadJson,
+          maxAttempts,
+          isoNow,
+          isoNow,
+        );
         return { jobId, status: "queued", checkpointReused: false };
       }
 
@@ -490,8 +498,7 @@ export class DurableReviewQueue {
         return { jobId, status: "completed", checkpointReused: true };
       }
 
-      this.db
-        .prepare(`
+      this.statement(`
           UPDATE review_jobs
           SET repo = ?, item_type = ?, item_number = ?, title = ?, priority_band = ?, priority_score = ?,
               input_fingerprint = ?, prompt_schema_version = ?, payload_json = ?, status = 'queued',
@@ -499,24 +506,32 @@ export class DurableReviewQueue {
               attempts = 0, max_attempts = ?, last_error = NULL, last_error_code = NULL,
               failed_accounts_json = '[]', updated_at = ?
           WHERE job_id = ?
-        `)
-        .run(
-          job.repo,
-          job.itemType,
-          job.itemNumber,
-          job.title,
-          job.priorityBand,
-          job.priorityScore,
-          job.inputFingerprint,
-          job.promptSchemaVersion,
-          payloadJson,
-          maxAttempts,
-          isoNow,
-          jobId,
-        );
+        `).run(
+        job.repo,
+        job.itemType,
+        job.itemNumber,
+        job.title,
+        job.priorityBand,
+        job.priorityScore,
+        job.inputFingerprint,
+        job.promptSchemaVersion,
+        payloadJson,
+        maxAttempts,
+        isoNow,
+        jobId,
+      );
 
       return { jobId, status: "queued", checkpointReused: false };
     });
+  }
+
+  /**
+   * Enqueue a batch of jobs in one transaction: if one of them throws, none is stored.
+   * An empty batch returns without waiting for the write lock.
+   */
+  public enqueueJobs(jobs: EnqueueReviewJobInput[]): Array<ReturnType<DurableReviewQueue["enqueueJob"]>> {
+    if (jobs.length === 0) return [];
+    return this.runImmediate(() => jobs.map((job) => this.enqueueJob(job)));
   }
 
   /**
@@ -547,6 +562,8 @@ export class DurableReviewQueue {
 
       // Fetch candidates ordered by priority_score DESC, item_number ASC. Filters are
       // applied here so non-matching jobs are never claimed or charged an attempt.
+      // This is a single pass that ends at the first job still in need of a review. The
+      // connection refuses writes while it is open, so every update waits until after it.
       const where = claimFilterSql(filter);
       const candidates = this.db
         .prepare(`
@@ -554,10 +571,12 @@ export class DurableReviewQueue {
           WHERE status = 'queued' AND attempts < max_attempts${where.sql}
           ORDER BY priority_score DESC, item_number ASC
         `)
-        .all(...where.params) as ReviewJobRecord[];
+        .iterate(...where.params) as IterableIterator<ReviewJobRecord>;
 
-      for (const candidate of candidates) {
-        const checkpointKey = `${candidate.repo}:${candidate.item_type}:${candidate.item_number}:${candidate.input_fingerprint}:${candidate.prompt_schema_version}`;
+      let candidate: ReviewJobRecord | undefined;
+      const reviewedJobIds: string[] = [];
+      for (const job of candidates) {
+        const checkpointKey = `${job.repo}:${job.item_type}:${job.item_number}:${job.input_fingerprint}:${job.prompt_schema_version}`;
         const cp = this.db.prepare("SELECT * FROM review_checkpoints WHERE checkpoint_key = ?").get(checkpointKey) as
           | ReviewCheckpointRecord
           | undefined;
@@ -570,14 +589,23 @@ export class DurableReviewQueue {
             !cp.result_json.includes('"rawContent":');
 
           if (isCpValid) {
-            const isoNow = new Date(nowMs).toISOString();
-            this.db
-              .prepare("UPDATE review_jobs SET status = 'completed', updated_at = ? WHERE job_id = ?")
-              .run(isoNow, candidate.job_id);
+            reviewedJobIds.push(job.job_id);
             continue;
           }
         }
 
+        candidate = job;
+        break;
+      }
+
+      for (const jobId of reviewedJobIds) {
+        const isoNow = new Date(nowMs).toISOString();
+        this.db
+          .prepare("UPDATE review_jobs SET status = 'completed', updated_at = ? WHERE job_id = ?")
+          .run(isoNow, jobId);
+      }
+
+      if (candidate) {
         // Claim candidate atomically
         const leaseId = randomUUID();
         const leaseExpiresAt = nowMs + leaseDurationMs;
@@ -1054,13 +1082,15 @@ export class DurableReviewQueue {
 
   /**
    * Retrieves the latest valid review checkpoint for a repo and item number.
-   * Excludes checkpoints marked 'invalid'.
+   * Excludes checkpoints marked 'invalid'. The item types are listed because the lookup
+   * index is on (repo, item_type, item_number): without them it reads every checkpoint of the repo.
    */
   public getLatestValidCheckpoint(repo: string, itemNumber: number): ReviewCheckpointRecord | null {
     const row = this.db
       .prepare(
         `SELECT * FROM review_checkpoints
-         WHERE repo = ? AND item_number = ? AND (checkpoint_status IS NULL OR checkpoint_status != 'invalid')
+         WHERE repo = ? AND item_type IN ('pr', 'issue') AND item_number = ?
+           AND (checkpoint_status IS NULL OR checkpoint_status != 'invalid')
          ORDER BY completed_at DESC LIMIT 1`,
       )
       .get(repo, itemNumber);

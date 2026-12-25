@@ -348,12 +348,9 @@ Hosting git repositories or replacing interactive human code reviews.
           };
         }
         if (queryStr.includes("search")) {
-          // Author merge count queries
-          return {
-            search: {
-              issueCount: 12,
-            },
-          };
+          // Author merge count queries: one aliased search per author
+          const aliases = [...queryStr.matchAll(/(\w+): search/g)].map(([, alias]) => alias);
+          return Object.fromEntries(aliases.map((alias) => [alias, { issueCount: 12 }]));
         }
         return {};
       }),
@@ -422,6 +419,7 @@ Hosting git repositories or replacing interactive human code reviews.
       expect(topRanked.score).toBeGreaterThan(ranked[1].score);
       expect(topRanked.signals.hasTests).toBe(1.0);
       expect(topRanked.signals.ciPassing).toBe(1.0);
+      expect(topRanked.signals.authorHistory).toBeCloseTo(0.54); // 12 merged PRs
 
       // 4. Execute runVision consuming SQLite items against vision document
       const visionScores = await runVision(ctx, { doc: visionDocPath });

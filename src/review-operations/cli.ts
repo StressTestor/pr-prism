@@ -8,12 +8,23 @@ import { OperationsGitHub } from "./github.js";
 import { paidModel, reconcile, runOperations } from "./runner.js";
 import { OperationsStore } from "./store.js";
 
+// Why items failed or wait, in words that say what to do. Lines are cut at the width of the terminal, so keep them short.
+const REASONS: Record<string, string> = {
+  provider_refused: "provider refused the account, check its key and credit; next try after 6 hours",
+  remote_or_export_failure: "GitHub read or draft export failed, check token and output folder; next try after 6 hours",
+  github_window_exceeded:
+    "too large for one GitHub rate-limit window, others go first; use a token with a higher limit",
+  provider_or_schema_failure: "unusable model answer or rejected request; next try when the item changes",
+  retry_limit: "provider failed three times; next try when the item changes",
+  retry_after_failure: "failed earlier; next try in the next run",
+};
 export function renderSnapshot(value: ReturnType<OperationsStore["snapshot"]>, columns = 120, rows = 40): string {
   const time = (seconds: number | null) => (seconds === null ? "N/A" : `${Math.ceil(seconds)}s`);
   const lines = [
     `${value.repo} | ${value.type}`,
     `Current ${value.counts.completed_current ?? 0}/${value.totalOpen} open | missing ${value.missingCurrent} | stale ${value.staleItems} (${value.historicalStale} historical)`,
     `Inventory only ${value.inventoryKnown} | Pending ${value.counts.pending ?? 0} | incomplete evidence ${value.counts.partial ?? 0} | failed ${value.counts.failed ?? 0} | paused ${value.counts.paused ?? 0}`,
+    ...value.reasons.filter((r) => REASONS[r.reason]).map((r) => `${r.items} ${r.state}: ${REASONS[r.reason]}`),
     `Externally resolved/skipped ${value.externallyHandled} | active workers ${value.workers.length}`,
     `Requests reserved/attempted ${value.requests.reserved} | uncertain ${value.requests.uncertain} | remaining budget ${value.requests.remainingBudget}`,
     `Throughput ${value.throughput.completedBatchesPerMinute?.toFixed(2) ?? "N/A"} batches/min`,

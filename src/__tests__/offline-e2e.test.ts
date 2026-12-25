@@ -361,11 +361,10 @@ Hosting git repositories or replacing interactive human code reviews.
       (client as unknown as { octokit: unknown }).octokit = octokitMock;
 
       // Mock client methods needed for scoring context
-      vi.spyOn(client, "getAuthorMergeCountGraphQL").mockImplementation(async (auth: string) => {
-        if (auth === "contributor-alice") return 15;
-        if (auth === "contributor-bob") return 1;
-        return 0;
-      });
+      const mergeCounts: Record<string, number> = { "contributor-alice": 15, "contributor-bob": 1 };
+      vi.spyOn(client, "getAuthorMergeCountsGraphQL").mockImplementation(
+        async (authors: string[]) => new Map(authors.map((author) => [author, mergeCounts[author] ?? 0])),
+      );
       vi.spyOn(client, "getAuthorMergeCount").mockImplementation(async (auth: string) => {
         if (auth === "contributor-alice") return 15;
         if (auth === "contributor-bob") return 1;
@@ -373,6 +372,7 @@ Hosting git repositories or replacing interactive human code reviews.
       });
 
       const scorerContext = await buildScorerContext(allItems, client, store, repoFull);
+      expect(scorerContext.authorMergeCounts.get("contributor-alice")).toBe(15);
       const ranked = rankPRs(allItems, config, scorerContext);
 
       expect(ranked.length).toBeGreaterThanOrEqual(2);

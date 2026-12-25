@@ -38,6 +38,18 @@ export function parseCodeowners(content: string): CodeownerRule[] {
   return rules;
 }
 
+const TRAILING_PUNCTUATION = `.,;:)}]'"`;
+
+/**
+ * Strip trailing punctuation from a path. Walks back from the end, which keeps
+ * the cost linear on long input.
+ */
+function stripTrailingPunctuation(path: string): string {
+  let end = path.length;
+  while (end > 0 && TRAILING_PUNCTUATION.includes(path[end - 1])) end--;
+  return path.slice(0, end);
+}
+
 /**
  * Extract file paths and component names from issue text.
  * Looks for:
@@ -55,8 +67,7 @@ function extractPaths(text: string): string[] {
   while ((match = pathRegex.exec(text)) !== null) {
     const p = match[1];
     if (p && p.length > 2) {
-      // strip trailing punctuation
-      paths.add(p.replace(/[.,;:)}\]'"]+$/, ""));
+      paths.add(stripTrailingPunctuation(p));
     }
   }
 
@@ -83,35 +94,42 @@ function extractPaths(text: string): string[] {
 }
 
 /**
- * Check whether a file path matches a CODEOWNERS glob pattern.
+ * The text that a path followed by a newline contains exactly when a
+ * CODEOWNERS pattern matches it.
  * Supports:
- *  - exact prefix matching (src/auth/ matches src/auth/login.ts)
  *  - wildcard extension (*.ts matches foo.ts)
- *  - directory prefix (src/api matches src/api/routes.ts)
+ *  - directory or prefix, anywhere in the path (src/auth and src/auth/ both
+ *    match src/auth/login.ts, src/auth.ts and app/src/auth/login.ts)
  */
-function matchesPattern(filePath: string, pattern: string): boolean {
+function searchText(pattern: string): string {
   // normalize: strip leading slash
-  const normPath = filePath.replace(/^\//, "");
   const normPattern = pattern.replace(/^\//, "");
 
   // wildcard extension: *.ts
-  if (normPattern.startsWith("*.")) {
-    const ext = normPattern.slice(1); // .ts
-    return normPath.endsWith(ext);
+  if (normPattern.startsWith("*.")) return `${normPattern.slice(1)}\n`;
+
+  return normPattern.replace(/\/$/, "");
+}
+
+/**
+ * Find the rules that match any of the paths, ordered by the first path each
+ * one matches, then as listed. A rule adds nothing at later paths, because its
+ * owners are already known by then.
+ */
+function matchingRules(paths: string[], rules: CodeownerRule[]): CodeownerRule[] {
+  // Search all paths at once for each rule, which is much cheaper on long input
+  // than testing every path against every rule. Paths and patterns cannot
+  // contain a newline, so a match never spans two paths.
+  const lines = `\n${paths.map((path) => path.replace(/^\//, "")).join("\n")}\n`;
+  const matches: { rule: CodeownerRule; line: number }[] = [];
+
+  for (const rule of rules) {
+    const at = lines.indexOf(searchText(rule.pattern));
+    if (at !== -1) matches.push({ rule, line: lines.lastIndexOf("\n", at) });
   }
 
-  // directory or prefix pattern
-  // "src/auth/" matches "src/auth/login.ts"
-  // "src/auth" matches "src/auth/login.ts" and "src/auth.ts"
-  if (normPath === normPattern) return true;
-  if (normPath.startsWith(normPattern)) return true;
-
-  // check if the extracted path is a substring match for the pattern directory
-  // e.g., path "auth/login.ts" should match pattern "src/auth/"
-  const patternDir = normPattern.replace(/\/$/, "");
-  if (normPath.includes(patternDir)) return true;
-
-  return false;
+  // the sort is stable, so rules that first match the same path stay as listed
+  return matches.sort((a, b) => a.line - b.line).map(({ rule }) => rule);
 }
 
 /**
@@ -137,21 +155,25 @@ export function suggestOwners(
   // track suggestions keyed by login to dedupe
   const suggestions = new Map<string, OwnerSuggestion>();
 
-  for (const filePath of paths) {
-    for (const rule of rules) {
-      if (matchesPattern(filePath, rule.pattern)) {
-        for (const owner of rule.owners) {
-          if (!suggestions.has(owner)) {
-            suggestions.set(owner, {
-              login: owner,
-              reason: `owns ${rule.pattern} in CODEOWNERS`,
-            });
-          }
+  // Entries are only ever appended, never changed or removed, so the answer is
+  // final once it holds 3 owners, or every owner the file names if that is fewer.
+  const wanted = Math.min(3, new Set(rules.flatMap((rule) => rule.owners)).size);
+
+  // The first batch holds every path of an ordinary issue. Doubling it lets a
+  // very long one stop early too, for a few more searches per rule at most.
+  for (let start = 0, size = 64; start < paths.length; start += size, size *= 2) {
+    for (const rule of matchingRules(paths.slice(start, start + size), rules)) {
+      for (const owner of rule.owners) {
+        if (!suggestions.has(owner)) {
+          suggestions.set(owner, {
+            login: owner,
+            reason: `owns ${rule.pattern} in CODEOWNERS`,
+          });
+          if (suggestions.size === wanted) return [...suggestions.values()];
         }
       }
     }
   }
 
-  // return up to 3
-  return [...suggestions.values()].slice(0, 3);
+  return [...suggestions.values()];
 }

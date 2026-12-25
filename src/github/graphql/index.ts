@@ -1,4 +1,4 @@
-export { getAuthorMergeCountGraphQL } from "./author.js";
+export { getAuthorMergeCountGraphQL, getAuthorMergeCountsGraphQL } from "./author.js";
 export { type Changes, type ChangesOptions, fetchChangesGraphQL, type ScanSeen } from "./changes.js";
 export { fetchIssuesGraphQL } from "./issues.js";
 export { fetchPRsGraphQL } from "./prs.js";

@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
+import Database from "better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
 import { VectorStore } from "../store.js";
 
@@ -8,6 +9,18 @@ function tmpDb(): string {
   const dir = mkdtempSync(resolve(tmpdir(), "prism-test-"));
   return resolve(dir, "test.db");
 }
+
+const ITEM = {
+  id: "test/repo:pr:1",
+  type: "pr" as const,
+  number: 1,
+  repo: "test/repo",
+  title: "T",
+  bodySnippet: "B",
+  metadata: {},
+  createdAt: "2026-01-01",
+  updatedAt: "2026-01-01",
+};
 
 describe("VectorStore", () => {
   const dbs: string[] = [];
@@ -38,9 +51,86 @@ describe("VectorStore", () => {
     dbs.push(path);
     const store1 = new VectorStore(path, 384, "model-a");
     store1.setMeta("embedding_model", "model-a");
+    store1.upsert({ ...ITEM, embedding: new Float32Array(384).fill(0.1) });
     store1.close();
 
     expect(() => new VectorStore(path, 384, "model-b")).toThrow("embedding model changed");
+  });
+
+  describe("a database a scan left without a single vector", () => {
+    /** What a scan writes before its first request, here with settings that turn out to be wrong. */
+    function afterStoppedScan(): string {
+      const path = tmpDb();
+      dbs.push(path);
+      const store = new VectorStore(path, 384, "mistyped");
+      store.setMeta("embedding_model", "mistyped");
+      store.close();
+      return path;
+    }
+
+    /** Whether running this commits anything to the database. */
+    function writes(path: string, run: () => void): boolean {
+      const watcher = new Database(path);
+      const version = () => watcher.pragma("data_version", { simple: true });
+      const before = version();
+      run();
+      const changed = version() !== before;
+      watcher.close();
+      return changed;
+    }
+
+    it("opens with another model", () => {
+      const path = afterStoppedScan();
+      const store = new VectorStore(path, 384, "corrected");
+      store.upsertEmbeddingOnly("test:pr:1", new Float32Array(384).fill(0.1));
+      expect(store.hasEmbeddings()).toBe(true);
+      store.close();
+    });
+
+    it("is refused with another model once it holds an item, even one without a vector", () => {
+      const path = afterStoppedScan();
+      const store = new VectorStore(path, 384, "mistyped");
+      store.upsert({ ...ITEM, embedding: null });
+      store.close();
+      expect(() => new VectorStore(path, 384, "corrected")).toThrow(
+        "embedding model changed from mistyped to corrected. run `prism re-embed`",
+      );
+    });
+
+    it("takes the configured vector size when a scan asks for it", () => {
+      const path = afterStoppedScan();
+      const store = new VectorStore(path, 8, "corrected");
+      store.resizeEmptyVecItems();
+      store.upsertEmbeddingOnly("test:pr:1", new Float32Array(8).fill(0.1));
+      expect(store.search(new Float32Array(8).fill(0.1), 1).map((hit) => hit.id)).toEqual(["test:pr:1"]);
+      store.close();
+      expect(() => new VectorStore(path, 384)).toThrow("dimension mismatch: database has 8-dim embeddings");
+    });
+
+    it("is not changed by opening it, whatever the settings", () => {
+      const path = afterStoppedScan();
+      expect(writes(path, () => new VectorStore(path).close())).toBe(false);
+      expect(writes(path, () => new VectorStore(path, 384, "corrected").close())).toBe(false);
+      expect(writes(path, () => new VectorStore(path, 8, "corrected").close())).toBe(false);
+      const resize = () => {
+        const store = new VectorStore(path, 8);
+        store.resizeEmptyVecItems();
+        store.close();
+      };
+      expect(writes(path, resize)).toBe(true); // the watcher does notice a change
+      expect(writes(path, resize)).toBe(false);
+    });
+
+    it("keeps its size when another process has stored a vector by then", () => {
+      const path = afterStoppedScan();
+      const late = new VectorStore(path, 8);
+      const early = new VectorStore(path, 384);
+      early.upsertEmbeddingOnly("test:pr:1", new Float32Array(384).fill(0.1));
+      late.resizeEmptyVecItems();
+      expect(early.getEmbedding("test:pr:1")).toHaveLength(384);
+      early.close();
+      late.close();
+    });
   });
 
   it("no mismatch when model matches", () => {

@@ -17,7 +17,7 @@ import {
   verifyAccountsIndependently,
 } from "../../review-scheduler.js";
 import { reviewPR } from "../../reviewer.js";
-import { VectorStore } from "../../store.js";
+import { recordedNativeDimensions, VectorStore } from "../../store.js";
 import type { PRItem, ReviewResult } from "../../types.js";
 import { displayReview } from "../formatting/review.js";
 
@@ -480,6 +480,8 @@ export function registerReviewCommand(program: Command): void {
         model: env.EMBEDDING_MODEL,
         baseUrl: env.EMBEDDING_BASE_URL,
         dimensions: env.EMBEDDING_DIMENSIONS,
+        // Reviews never embed. The provider is only here for its vector size.
+        recordedNativeDimensions: () => recordedNativeDimensions(env.EMBEDDING_PROVIDER, env.EMBEDDING_MODEL),
       });
       const store = new VectorStore(undefined, embedder.dimensions, env.EMBEDDING_MODEL);
 

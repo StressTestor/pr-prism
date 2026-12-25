@@ -2,8 +2,7 @@ import { existsSync } from "node:fs";
 import chalk from "chalk";
 import type { Command } from "commander";
 import { getRepos, loadConfig, loadEnvConfig, parseRepo } from "../../config.js";
-import { checkEmbeddingReachability } from "../../doctor.js";
-import { GitHubClient } from "../../github.js";
+import { checkEmbeddingReachability, probeGitHub } from "../../doctor.js";
 import { VectorStore } from "../../store.js";
 import { getDatabasePath } from "../shared/paths.js";
 
@@ -45,12 +44,10 @@ export function registerDoctorCommand(program: Command): void {
       if (env && config) {
         try {
           const { owner, repo } = parseRepo(getRepos(config)[0]);
-          const github = new GitHubClient(env.GITHUB_TOKEN, owner, repo);
-          await github.fetchPRs({ maxItems: 1 });
-          const rl = github.getRateLimit();
+          const rl = await probeGitHub(env.GITHUB_TOKEN, owner, repo);
           pass("github", `Token valid (${rl.remaining}/${rl.limit} API calls remaining)`);
         } catch (e: any) {
-          // Octokit errors carry .status; the retry wrapper rethrows 401/403 as ProviderError with .statusCode
+          // Octokit errors carry .status; the probe rethrows 401/403 as ProviderError with .statusCode
           const status = e.status ?? e.statusCode;
           if (status === 401) {
             fail("github", "Token invalid or expired. Generate at https://github.com/settings/tokens");

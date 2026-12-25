@@ -1,6 +1,12 @@
 import chalk from "chalk";
+import { stripControlChars } from "./sanitize.js";
 
 export class ProviderError extends Error {
+  /** How long the provider asked to wait, if it sent a retry-after header. */
+  retryAfterMs?: number;
+  /** The provider's own words, if it sent any: status and start of the body, safe to print. */
+  detail?: string;
+
   constructor(
     public provider: string,
     public reason: string,
@@ -16,7 +22,21 @@ export class ProviderError extends Error {
   }
 }
 
-interface ProviderErrorOptions {
+const REBUILD_VECTORS = "run `prism re-embed` to re-embed with current provider, or `prism reset` to start fresh.";
+
+/** The stored vectors and the configured provider differ in size. */
+export function dimensionMismatchError(stored: number, provided: number): Error {
+  return new Error(
+    `dimension mismatch: database has ${stored}-dim embeddings but provider uses ${provided}. ${REBUILD_VECTORS}`,
+  );
+}
+
+/** The stored vectors came from another model than the configured one. */
+export function embeddingModelChangedError(stored: string, configured: string): Error {
+  return new Error(`embedding model changed from ${stored} to ${configured}. ${REBUILD_VECTORS}`);
+}
+
+export interface ProviderErrorOptions {
   apiKeyEnvVar?: string;
   secrets?: Array<string | undefined>;
 }
@@ -110,6 +130,19 @@ export function classifyFetchError(provider: string, err: any, opts?: ProviderEr
   }
 
   return new ProviderError(provider, msg, "Check your configuration and try again");
+}
+
+/** Provider text for the end of a message: one short line without secrets and control characters. */
+export function providerExcerpt(text: string, secrets?: Array<string | undefined>, maxLength = 160): string {
+  return sanitizeProviderMessage(stripControlChars(text), secrets, maxLength);
+}
+
+/** Reads a retry-after header, which holds either seconds or an HTTP date. */
+export function parseRetryAfter(value: string | null | undefined): number | undefined {
+  if (!value) return undefined;
+  const seconds = Number(value);
+  const ms = Number.isNaN(seconds) ? Date.parse(value) - Date.now() : seconds * 1000;
+  return Number.isFinite(ms) ? Math.max(0, ms) : undefined;
 }
 
 export function formatZodError(error: unknown): string {
