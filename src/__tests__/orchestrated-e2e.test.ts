@@ -271,9 +271,7 @@ Hosting git repositories or replacing interactive human code reviews.
           totalCount: 2,
           nodes: [{ state: "APPROVED" }, { state: "APPROVED" }],
         },
-        commits: {
-          nodes: [{ commit: { statusCheckRollup: { state: "SUCCESS" } } }],
-        },
+        statusCheckRollup: { state: "SUCCESS" },
         closingIssuesReferences: {
           nodes: [{ number: 50, repository: { nameWithOwner: repoFull } }],
         },
@@ -300,9 +298,7 @@ Hosting git repositories or replacing interactive human code reviews.
           totalCount: 0,
           nodes: [],
         },
-        commits: {
-          nodes: [{ commit: { statusCheckRollup: { state: "PENDING" } } }],
-        },
+        statusCheckRollup: { state: "PENDING" },
         closingIssuesReferences: {
           nodes: [{ number: 50, repository: { nameWithOwner: repoFull } }],
         },
@@ -539,7 +535,7 @@ Hosting git repositories or replacing interactive human code reviews.
       labels: { nodes: [] },
       files: { nodes: [] },
       reviews: { totalCount: 1, nodes: [{ state: "APPROVED" }] },
-      commits: { nodes: [{ commit: { statusCheckRollup: { state: "PENDING" } } }] },
+      statusCheckRollup: { state: "PENDING" },
     };
 
     const octokitMock = {
@@ -578,7 +574,7 @@ Hosting git repositories or replacing interactive human code reviews.
       expect(embedBatchCalls).toBe(callsBeforeRepeated); // 0 additional embedding calls
 
       // Third scan with metadata drift (CI changes to SUCCESS, reviewCount changes to 3, but updatedAt is identical)
-      prNode.commits.nodes[0].commit.statusCheckRollup.state = "SUCCESS";
+      prNode.statusCheckRollup.state = "SUCCESS";
       prNode.reviews.totalCount = 3;
 
       await runScan(ctx, {});
@@ -617,7 +613,7 @@ Hosting git repositories or replacing interactive human code reviews.
         labels: { nodes: [] },
         files: { nodes: [{ path: "src/retry.ts" }, { path: "src/retry.test.ts" }] },
         reviews: { totalCount: 2, nodes: [{ state: "APPROVED" }, { state: "APPROVED" }] },
-        commits: { nodes: [{ commit: { statusCheckRollup: { state: "SUCCESS" } } }] },
+        statusCheckRollup: { state: "SUCCESS" },
       },
       {
         number: 102,
@@ -636,7 +632,7 @@ Hosting git repositories or replacing interactive human code reviews.
         labels: { nodes: [] },
         files: { nodes: [{ path: "src/retry.ts" }] },
         reviews: { totalCount: 0, nodes: [] },
-        commits: { nodes: [{ commit: { statusCheckRollup: { state: "PENDING" } } }] },
+        statusCheckRollup: { state: "PENDING" },
       },
     ];
 
@@ -719,7 +715,7 @@ Hosting git repositories or replacing interactive human code reviews.
         labels: { nodes: [{ name: "bug" }] },
         files: { nodes: [{ path: "src/retry.ts" }, { path: "src/retry.test.ts" }] },
         reviews: { totalCount: 2, nodes: [{ state: "APPROVED" }, { state: "APPROVED" }] },
-        commits: { nodes: [{ commit: { statusCheckRollup: { state: "SUCCESS" } } }] },
+        statusCheckRollup: { state: "SUCCESS" },
         closingIssuesReferences: { nodes: [{ number: 50, repository: { nameWithOwner: repoFull } }] },
       },
       {
@@ -739,7 +735,7 @@ Hosting git repositories or replacing interactive human code reviews.
         labels: { nodes: [{ name: "bug" }] },
         files: { nodes: [{ path: "src/retry.ts" }] },
         reviews: { totalCount: 0, nodes: [] },
-        commits: { nodes: [{ commit: { statusCheckRollup: { state: "PENDING" } } }] },
+        statusCheckRollup: { state: "PENDING" },
         closingIssuesReferences: { nodes: [{ number: 50, repository: { nameWithOwner: repoFull } }] },
       },
       {
@@ -759,7 +755,7 @@ Hosting git repositories or replacing interactive human code reviews.
         labels: { nodes: [{ name: "documentation" }] },
         files: { nodes: [{ path: "docs/VISION.md" }] },
         reviews: { totalCount: 1, nodes: [{ state: "APPROVED" }] },
-        commits: { nodes: [{ commit: { statusCheckRollup: { state: "SUCCESS" } } }] },
+        statusCheckRollup: { state: "SUCCESS" },
       },
     ];
 

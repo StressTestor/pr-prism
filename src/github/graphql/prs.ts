@@ -4,6 +4,14 @@ import type { FetchOptions, GitHubContext } from "../types.js";
 import { AdaptivePageSize, MIN_GRAPHQL_PAGE_SIZE } from "./page-size.js";
 import { PRS_QUERY } from "./queries.js";
 
+export function warnIfClosingRefsTruncated(pr: any): void {
+  const closingTotal = pr.closingIssuesReferences?.totalCount || 0;
+  const closingFetched = pr.closingIssuesReferences?.nodes?.length || 0;
+  if (closingTotal > closingFetched) {
+    console.warn(`warning: closing refs truncated for PR #${pr.number} (${closingFetched} of ${closingTotal})`);
+  }
+}
+
 export async function fetchPRsGraphQL(context: GitHubContext, opts: FetchOptions = {}): Promise<PRItem[]> {
   const { since, state = "open", maxItems = 5000, onProgress } = opts;
   const items: PRItem[] = [];
@@ -63,6 +71,7 @@ export async function fetchPRsGraphQL(context: GitHubContext, opts: FetchOptions
       throw new Error(`GraphQL response missing pullRequests for ${context.owner}/${context.repo}`);
     }
     totalCount = prs.totalCount;
+    opts.onTotal?.(totalCount);
 
     if (!prs.nodes || prs.nodes.length === 0) break;
 
@@ -81,12 +90,7 @@ export async function fetchPRsGraphQL(context: GitHubContext, opts: FetchOptions
       seenNumbers.add(pr.number);
 
       items.push(normalizeGraphQLPR(pr, repoFull));
-
-      const closingTotal = pr.closingIssuesReferences?.totalCount || 0;
-      const closingFetched = pr.closingIssuesReferences?.nodes?.length || 0;
-      if (closingTotal > closingFetched) {
-        console.warn(`warning: closing refs truncated for PR #${pr.number} (${closingFetched} of ${closingTotal})`);
-      }
+      warnIfClosingRefsTruncated(pr);
     }
 
     onProgress?.(items.length, totalCount);

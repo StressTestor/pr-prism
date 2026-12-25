@@ -54,6 +54,7 @@ export async function fetchIssuesGraphQL(context: GitHubContext, opts: FetchOpti
       throw new Error(`GraphQL response missing issues for ${context.owner}/${context.repo}`);
     }
     totalCount = issues.totalCount;
+    opts.onTotal?.(totalCount);
 
     if (!issues.nodes || issues.nodes.length === 0) break;
 

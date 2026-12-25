@@ -76,6 +76,7 @@ triage ─ run everything in one shot
 ```bash
 prism scan --state all              # open + closed items
 prism scan --since 7d               # only items updated in last 7 days
+prism scan --full                   # read every open item again (see repeat scans)
 prism dupes --threshold 0.9         # stricter similarity
 prism dupes --cluster 3             # inspect specific cluster
 prism dupes --starmap map.json      # stable JSON contract for visualizers
@@ -100,6 +101,27 @@ prism benchmark --provider openai --base-url https://compatible-provider.example
 embedding configuration below; credentials always come from `EMBEDDING_API_KEY`. Never supply API keys as command-line
 arguments. The benchmark refetches the current repository population once and compares cluster overlap and speed across
 models; it is not a labelled accuracy benchmark.
+
+## repeat scans
+
+the first `prism scan` reads every open PR and issue. the next one reads what was updated since, then checks every other open PR by id, because CI, reviews, labels, closing refs and author names change without touching a PR's update time.
+
+it reads everything again, and says why, when:
+
+- there's no finished scan to build on, or the last one used `--rest`
+- `max_prs` changed
+- the last full pass is over 7 days old
+- you run `prism scan --full`
+
+with `--since`, `--state` or `--rest` it reads the whole range you asked for every time.
+
+some things wait for the next full pass:
+
+- an issue nobody touched isn't read again, so a label renamed or deleted for the whole repo (or an author who changed their login) stays old on that row
+- with more open items than `max_prs`, older ones that come into range when others close
+- diff size and test files of a PR when only its base branch moved
+
+if github refuses with a rate limit, the scan waits as long as it's told and goes on one request at a time. nothing in your database changes until everything is fetched.
 
 ## zero cost setup
 
@@ -395,7 +417,7 @@ ctx.store.close();
 - dimensional selection: OpenAI-compatible endpoints receive `EMBEDDING_DIMENSIONS` in the request; other providers use
   local Matryoshka truncation when supported
 - ANN pre-filtering kicks in at 5000+ items automatically
-- incremental scan: only embeds new/changed items
+- incremental scan: only fetches what can have changed (see [repeat scans](#repeat-scans)), only embeds new/changed items
 - crash recovery: resumes from last embedded item
 - batch size: configurable via `batch_size` in config (default 50)
 
@@ -403,7 +425,7 @@ ctx.store.close();
 
 - first scan of ~3500 PRs via GraphQL: ~3 min (pagination + author history)
 - embedding ~10000 items with nomic-embed-text locally: ~13 min on M1 Air (was ~47 min with qwen3)
-- after that it's incremental
+- after that it's incremental: 3635 PRs + 5000 issues took 6 to 7 min to read in full, and 28 s on the next scan
 - switching providers: `prism re-embed` or `prism reset`
 - sqlite-vec pinned at 0.1.7-alpha.2 (alpha but stable in our testing)
 

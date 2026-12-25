@@ -11,11 +11,13 @@ import {
   type ProviderConfig,
   prepareEmbeddingText,
 } from "./embeddings.js";
+import type { Changes } from "./github/graphql/index.js";
 import { GitHubClient } from "./github.js";
 import { applyLabelActions, ensureLabelsExist, type LabelAction } from "./labels.js";
-import { itemMetadata, preserveItemMetadata } from "./metadata.js";
+import { type ItemMetadata, itemMetadata, preserveItemMetadata, refreshedMetadata } from "./metadata.js";
 import { classifyClusterRelation } from "./relations.js";
 import { escapeTableCell, sanitizeTitle } from "./sanitize.js";
+import { dropScanRecord, planScan, saveScanRecord } from "./scan-record.js";
 import { buildScorerContext, rankPRs } from "./scorer.js";
 import { cosineSimilarity, isZeroVector } from "./similarity.js";
 import { STORED_BODY_SNIPPET_MAX_CHARS, VECTOR_GEOMETRY_VERSION, VectorStore } from "./store.js";
@@ -121,14 +123,19 @@ export async function reEmbedStoredItems(
 
 export async function runScan(
   ctx: PipelineContext,
-  opts: { since?: string; state?: string; useRest?: boolean; json?: boolean },
+  opts: { since?: string; state?: string; useRest?: boolean; json?: boolean; full?: boolean },
 ) {
   const { config, env, repoFull, github, store } = ctx;
   const since = opts.since ? parseDuration(opts.since) : undefined;
   const stateArg = opts.state || "open";
   const states = (stateArg === "all" ? "open,closed" : stateArg).split(",") as Array<"open" | "closed">;
 
+  // Only a scan of everything that is open can build on the last one and be built on
+  const isDefaultScan = !opts.useRest && !since && stateArg === "open";
+  const plan = isDefaultScan ? planScan(store, repoFull, config.max_prs, opts.full) : undefined;
+
   const allItems: PRItem[] = [];
+  let changes: Changes | undefined;
 
   if (opts.useRest) {
     // REST fallback — no deep scan signals
@@ -154,8 +161,21 @@ export async function runScan(
 
       allItems.push(...prs, ...issues);
     }
+  } else if (plan?.record) {
+    const spinner = ora(`Checking what changed in ${repoFull} since ${plan.record.finishedAt}...`).start();
+    changes = await github.fetchChangesGraphQL({
+      ...plan.changes,
+      onProgress: (done, all) => {
+        spinner.text = `Refreshing open PRs... ${done}/${all}`;
+      },
+    });
+    spinner.succeed(
+      `Read ${changes.prs.length} PRs and ${changes.issues.length} issues in full, refreshed ${changes.unmovedPRs.length} other open PRs`,
+    );
+    allItems.push(...changes.prs, ...changes.issues);
   } else {
     // GraphQL — gets CI, reviews, test files inline
+    if (plan) ora().info(`Full pass: ${plan.fullPassBecause}`);
     for (const state of states) {
       const spinner = ora(`Fetching ${state} PRs from ${repoFull} (GraphQL)...`).start();
       const prs = await github.fetchPRsGraphQL({
@@ -186,9 +206,16 @@ export async function runScan(
   const rl = github.getRateLimit();
   console.log(chalk.dim(`API budget: ${rl.remaining}/${rl.limit} remaining`));
 
+  // REST spells some authors differently, and a repeat scan would not read those issues again
+  if (opts.useRest) dropScanRecord(store, repoFull);
+
+  const refresh = (row: StoreItem, metadata: ItemMetadata) => {
+    // Write only on drift so a quiet repo costs zero UPDATEs per scan.
+    if (JSON.stringify(metadata) !== JSON.stringify(row.metadata)) store.refreshMetadata(row.id, metadata);
+  };
+
   // Filter unchanged — also detect items with missing embeddings (crash recovery)
   const newItems: PRItem[] = [];
-  let skipped = 0;
   let recovered = 0;
   for (const item of allItems) {
     const existing = store.getByNumber(repoFull, item.number);
@@ -198,12 +225,7 @@ export async function runScan(
       if (hasEmbedding) {
         // Unchanged text, but ciStatus/reviewCount/labels/closesIssues drift
         // without bumping updatedAt — keep them current, skip the embedding.
-        // Write only on drift so a quiet repo costs zero UPDATEs per scan.
-        const fresh = preserveItemMetadata(itemMetadata(item), existing.metadata);
-        if (JSON.stringify(fresh) !== JSON.stringify(existing.metadata)) {
-          store.refreshMetadata(existing.id, fresh);
-        }
-        skipped++;
+        refresh(existing, preserveItemMetadata(itemMetadata(item), existing.metadata));
       } else {
         recovered++;
         newItems.push(item);
@@ -212,6 +234,13 @@ export async function runScan(
       newItems.push(item);
     }
   }
+  for (const pr of changes?.unmovedPRs ?? []) {
+    const existing = store.getByNumber(repoFull, pr.number);
+    // Another scan of the same database may have stored a newer version in the meantime
+    if (existing?.updatedAt === pr.updatedAt) refresh(existing, refreshedMetadata(pr, existing.metadata));
+  }
+  const total = changes?.total ?? allItems.length;
+  const skipped = total - newItems.length;
 
   if (skipped > 0 || recovered > 0) {
     let msg = `Skipping ${skipped} unchanged items`;
@@ -329,8 +358,23 @@ export async function runScan(
   }
 
   store.setMeta("last_embed_date", new Date().toISOString());
+  if (plan) {
+    const prs = changes ? [...changes.prs, ...changes.unmovedPRs] : allItems.filter((item) => item.type === "pr");
+    saveScanRecord(
+      store,
+      repoFull,
+      {
+        maxItems: config.max_prs,
+        openPRs: prs.map((pr) => pr.number),
+        issuesRead: allItems.filter((item) => item.type === "issue").map((issue) => issue.number),
+        newestPR: changes ? changes.newestPR : prs[0]?.updatedAt,
+        newestIssue: changes ? changes.newestIssue : allItems.find((item) => item.type === "issue")?.updatedAt,
+      },
+      plan.record,
+    );
+  }
 
-  let embedMsg = `Embedded ${newItems.length} new items (${skipped} unchanged, ${allItems.length} total)`;
+  let embedMsg = `Embedded ${newItems.length} new items (${skipped} unchanged, ${total} total)`;
   if (zeroVectors > 0) {
     embedMsg += chalk.yellow(` (${zeroVectors} failed with zero vectors — excluded from clustering)`);
   }
@@ -345,7 +389,7 @@ export async function runScan(
         repo: repoFull,
         newItems: newItems.length,
         skipped,
-        total: allItems.length,
+        total,
         ...stats,
       }),
     );

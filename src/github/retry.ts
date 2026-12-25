@@ -9,6 +9,36 @@ export interface RetryInfo {
   reason?: RetryReason;
 }
 
+/** Nothing came back, as when GitHub answers a heavy GraphQL query with HTTP 200 and an empty or cut-off body. */
+class EmptyResponseError extends Error {
+  constructor() {
+    super("API returned empty response");
+  }
+}
+
+/**
+ * How long to wait when GitHub refused a request over a rate limit; undefined for every other error.
+ * A refusal is a 429, a 403 that carries retry-after or names the secondary limit, or HTTP 200 with a GraphQL error
+ * of type RATE_LIMITED. For the last one octokit keeps the headers on the error itself.
+ */
+export function rateLimitWaitSeconds(err: any): number | undefined {
+  const headers = err.response?.headers ?? err.headers ?? {};
+  const retryAfter = parseInt(headers["retry-after"], 10);
+  const refused =
+    err.status === 429 ||
+    (err.status === 403 && retryAfter >= 0) ||
+    /secondary rate limit/i.test(err.message || "") ||
+    (Array.isArray(err.errors) && err.errors.some((e: any) => e?.type === "RATE_LIMITED"));
+  if (!refused) return undefined;
+  if (retryAfter >= 0) return retryAfter;
+
+  const resetAt = parseInt(headers["x-ratelimit-reset"], 10);
+  if (headers["x-ratelimit-remaining"] === "0" && resetAt > 0) {
+    return Math.max(0, Math.ceil(resetAt - Date.now() / 1000)) + 1;
+  }
+  return 60;
+}
+
 export async function withRetryBackoff<T>(
   fn: (attempt: number, retry: RetryInfo) => Promise<T>,
   getRateLimit?: () => RateLimitInfo,
@@ -19,7 +49,7 @@ export async function withRetryBackoff<T>(
     try {
       const result = await fn(attempt, { reason });
       if (result === undefined || result === null) {
-        throw new Error("API returned empty response");
+        throw new EmptyResponseError();
       }
       return result;
     } catch (err: any) {
@@ -32,12 +62,19 @@ export async function withRetryBackoff<T>(
           401,
         );
       }
-      // 429 rate limit — wait and retry
-      if (err.status === 429) {
-        const retryAfter = parseInt(err.response?.headers?.["retry-after"] || "60", 10);
-        const waitMs = retryAfter * 1000;
-        console.warn(`Rate limited (429). Waiting ${retryAfter}s...`);
-        await sleepFn(waitMs);
+      // Refused over a rate limit: wait as long as GitHub says and retry
+      const waitSeconds = rateLimitWaitSeconds(err);
+      if (waitSeconds !== undefined) {
+        if (attempt === 4) {
+          throw new ProviderError(
+            "GitHub",
+            "Still over the rate limit after 5 tries",
+            "Wait a few minutes and run the command again",
+            err.status,
+          );
+        }
+        console.warn(`Rate limited${err.status ? ` (${err.status})` : ""}. Waiting ${waitSeconds}s...`);
+        await sleepFn(waitSeconds * 1000);
         reason = "rate-limit";
         continue;
       }
@@ -60,9 +97,11 @@ export async function withRetryBackoff<T>(
         );
       }
       // Transient errors (500, 502, 503, 504, timeouts, network transport) — retry with backoff
+      // A GraphQL query over GitHub's resource limits is one too: the pagers ask for less on the retry
       const errStatus = err.status || err.response?.status;
       const errMsg = err.message || "";
       const isTransient =
+        err instanceof EmptyResponseError ||
         errStatus === 500 ||
         errStatus === 502 ||
         errStatus === 503 ||
@@ -77,7 +116,7 @@ export async function withRetryBackoff<T>(
         err.code === "UND_ERR_CONNECT_TIMEOUT" ||
         err.name === "AbortError" ||
         err.name === "TimeoutError" ||
-        /timeout|hang up|reset/i.test(errMsg);
+        /timeout|hang up|reset|resource limits/i.test(errMsg);
 
       if (attempt < 4 && isTransient) {
         const delay = (attempt + 1) * 5000;

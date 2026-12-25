@@ -441,6 +441,14 @@ export class VectorStore {
     return map;
   }
 
+  /** Rows without a vector, for example after a killed scan or a half finished re-embed. */
+  getIdsWithoutEmbedding(repo: string): string[] {
+    const rows = this.db
+      .prepare("SELECT id FROM items WHERE repo = ? AND id NOT IN (SELECT id FROM vec_items)")
+      .all(repo) as Array<{ id: string }>;
+    return rows.map((row) => row.id);
+  }
+
   hasEmbeddings(): boolean {
     return this.db.prepare("SELECT 1 FROM vec_items LIMIT 1").get() !== undefined;
   }

@@ -83,7 +83,7 @@ describe("CLI Characterization - Command Option Signatures", () => {
   const commandHelpExpectations: Record<string, string[]> = {
     init: ["--repo", "--yes", "--no-verify"],
     doctor: ["--json"],
-    scan: ["--repo", "--since", "--state", "--rest", "--json"],
+    scan: ["--repo", "--since", "--state", "--full", "--rest", "--json"],
     dupes: [
       "--threshold",
       "--repo",

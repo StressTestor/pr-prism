@@ -2,7 +2,14 @@ import { Octokit } from "@octokit/rest";
 import type { VectorStore } from "../store.js";
 import type { PRItem, RateLimitInfo } from "../types.js";
 import { createWriteGate, type WriteGate } from "../write-gate.js";
-import { fetchIssuesGraphQL, fetchPRsGraphQL, getAuthorMergeCountGraphQL } from "./graphql/index.js";
+import {
+  type Changes,
+  type ChangesOptions,
+  fetchChangesGraphQL,
+  fetchIssuesGraphQL,
+  fetchPRsGraphQL,
+  getAuthorMergeCountGraphQL,
+} from "./graphql/index.js";
 import { RateLimiter } from "./rate-limit.js";
 import {
   applyLabel,
@@ -90,6 +97,11 @@ export class GitHubClient {
 
   async fetchIssuesGraphQL(opts: FetchOptions = {}): Promise<PRItem[]> {
     return fetchIssuesGraphQL(this.context, opts);
+  }
+
+  /** For a repeat scan: only what can have changed since the last finished one. */
+  async fetchChangesGraphQL(opts: ChangesOptions): Promise<Changes> {
+    return fetchChangesGraphQL(this.context, opts);
   }
 
   async getAuthorMergeCountGraphQL(author: string): Promise<number> {

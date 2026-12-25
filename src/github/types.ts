@@ -9,6 +9,8 @@ export interface FetchOptions {
   maxItems?: number;
   batchSize?: number;
   onProgress?: (fetched: number, total: number) => void;
+  /** GraphQL only: size of the whole listing, reported even when `since` or `maxItems` cuts the result short. */
+  onTotal?: (totalCount: number) => void;
 }
 
 export type CIStatus = "success" | "failure" | "pending" | "unknown";

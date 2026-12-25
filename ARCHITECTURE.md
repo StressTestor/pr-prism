@@ -38,9 +38,10 @@ src/                    # CLI tool (published to npm as prism-triage)
   github.ts             # compatibility facade re-exporting the github/ modules (keeps the pre-v5 import path)
   github/
     client.ts           # GitHubClient: holds the write gate (dry-run default), delegates to graphql/ and rest/
-    retry.ts            # backoff + retry; 401 fails immediately, never retried
+    retry.ts            # backoff + retry, empty responses included; waits out rate-limit refusals (429, secondary-limit 403, GraphQL RATE_LIMITED); 401 fails immediately, never retried
     rate-limit.ts       # rate-limit tracking
-    graphql/            # paginated PR/issue queries (adaptive page size on GraphQL errors)
+    graphql/            # paginated PR/issue queries (adaptive page size on GraphQL errors); changes.ts reads what can have changed since the last scan,
+                        # in-flight.ts keeps that at 4 requests in flight, 1 after a rate-limit refusal
     rest/               # REST fallbacks: PRs, issues, diffs, file content, labels
     normalization/      # one shape for REST and GraphQL: PR state, closedAt, CI rollup, bot authors, closing refs, test files
   maintainer/           # maintainer workbench: worklists, findings, deterministic draft comments, reports
@@ -82,6 +83,7 @@ src/                    # CLI tool (published to npm as prism-triage)
   # clustering compares every pair exactly; there is no approximate path.
   incident.ts           # incident windows: compile once, match closedAt at read time
   metadata.ts           # the stored-metadata shape, shared by the CLI and App paths
+  scan-record.ts        # what the last finished scan saw, one record per repo in prism_meta; decides between a repeat scan and a full pass
   config.ts             # Zod-validated YAML + env config
   errors.ts             # typed error classes
   types.ts              # shared interfaces
@@ -114,6 +116,7 @@ server/                 # webhook server (GitHub App)
 - **pipeline**: scan -> embed -> cluster -> score -> vision -> review. each step is independently testable
 - **multi-provider**: embedding and LLM providers are factory-created via config. zero-cost default (ollama + opencode)
 - **incremental processing**: only re-embeds new/changed items. crash-recoverable via sqlite
+- **repeat scans**: a default scan (GraphQL, state open, no `--since`) that finishes writes a record: the `updatedAt` at the top of each listing, the open PR numbers, `max_prs`, and when the last full pass finished. the next one pages PRs and issues in full only down to that point (minus 10 minutes), and re-reads every other open PR by node id for the fields that change without moving `updatedAt` (CI, reviews, labels, closing refs, author). a PR that turns out to have moved, and any row without a vector, is read in full by id. closed and deleted PRs drop out of the record and their rows stay as they were. everything is fetched before a row changes, and the record is written last. a full pass runs with `--full`, without a usable record (a `--rest` scan drops it: REST spells bot logins differently, and issues that did not move are not read again), when `max_prs` changed, when an open PR's row lacks `nodeId` or `headRefOid`, and when the last one is over 7 days old. until then it does not see: labels or authors renamed on issues that did not move, diff size and test files of a PR whose head commit did not move, and older items that come into range when a repo is over `max_prs`. bump `RECORD_VERSION` when a change to the queries or the normalization has to reach rows that did not move
 - **read-only default**: every GitHub mutation (labels, comments, closes, issue creation) funnels through one `write-gate.ts` gate that defaults to dry-run. CLI writes only under `--apply-labels`; the webhook server writes only when `PRISM_APPLY=1`. `--dry-run` always wins. (Fixes the prior leak where `ensureLabelsExist` created labels even under `--dry-run`, and the server writing unconditionally.) the maintainer action layer (`src/maintainer/`) adds a second check in front of that gate: an action applies only when all 9 confirmation checkpoints are verified and apply was requested, a lost or unserialisable mode resolves to dry-run, a dry-run action never reaches a live transport, and a live write is refused unless its audit log is appendable, and apply must be requested explicitly (`mode: "apply"`; the ambient `PRISM_APPLY`/`PRISM_WRITE` opt-in does not arm maintainer actions). the live `OctokitMaintainerTransport` is not exported from the package entry, and no CLI command constructs one; `prism maintainer prepare` only renders drafts.
 - **cross-repo**: config accepts multiple repos, dupe detection works across repo boundaries
 - **canonical selection**: one `selectCanonical()` (src/canonical.ts) picks each cluster's source of truth for the report, the starmap payload, and the live triage bot alike. issue-majority clusters resolve to the earliest report (the original bug); PR-majority ranks by lifecycle state (merged > open > closed), then a CI veto (a known-red build never outranks a same-state green sibling, before score), then quality score. the veto stops a high-scored PR with failing checks from becoming bestPick over the green fix that actually landed; only `ciStatus === "failure"` demotes, so a not-yet-reported PR is never penalized. fully deterministic - every tie bottoms out at item number - so re-runs name the same canonical. confirmed (identity) clusters override to the earliest-created rule: byte-identical dupes resolve by which-was-first, never score (a copy can outscore its original)
@@ -132,7 +135,7 @@ single SQLite database per project, managed by `store.ts`.
 |-------|---------|
 | items | PRs and issues with metadata (incl. `closedAt` in `metadata_json`; no migration needed) |
 | embeddings | vector embeddings (sqlite-vec) |
-| prism_meta | config versioning, model mismatch detection |
+| prism_meta | config versioning, model mismatch detection, last finished scan per repo (`scan_record:<owner/repo>`) |
 
 the scan db path resolves an explicit path > `PRISM_DB_PATH` > `$PRISM_DATA_DIR/prism.db` > `./data/prism.db`.
 the review workflows keep their own databases in the same data dir so they never migrate or
@@ -160,6 +163,7 @@ npm run server       # start webhook server
 
 - **macOS temp paths in tests**: `os.tmpdir()` is `/var/folders/...` but the CLI resolves it to `/private/var/...`. tests that compare printed paths wrap the temp dir in `realpathSync`.
 - **subprocess CLI tests time out under load**: several suites spawn `dist/cli.js` with vitest's 5s default. on a loaded machine they time out and pass alone. rebuild (`npm run build`) first, since they run the built CLI.
+- **GitHub's UPDATED_AT order lags for some PRs**: 13 of 3,632 PRs in a recorded listing sat among rows up to two months older than the `updatedAt` they report. paging down to a date can miss them, so a repeat scan reads every known PR the listing did not return by id, and takes its marker from the first listed row instead of the newest `updatedAt` seen.
 - **`--open-only` on an old queue**: it filters on `payload.isOpen`, which seeders write since this change. jobs seeded earlier have no `isOpen` and never match; the CLI warns when nothing matches.
 - **jev decisions written before the mock rename**: a `--mock` row from an older build is stored under the real model id and reads as a paid decision. `prism decide status` can't tell them apart; delete `decisions.db` if you ran `--mock` on an older build.
 
