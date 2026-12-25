@@ -96,8 +96,12 @@ export class OperationsStore {
             e.state === "open" ? "evidence_changed" : e.state,
           );
         }
+        // The same id means the same fingerprint, so only observedAt and health can differ. Keeping the old ones
+        // would leave outdated probe digests in place and send a finished item back on every reconciliation.
         this.db
-          .prepare("INSERT OR IGNORE INTO v5_jobs VALUES(?,?,?,?,?,?,?,?,NULL,NULL)")
+          .prepare(
+            "INSERT INTO v5_jobs VALUES(?,?,?,?,?,?,?,?,NULL,NULL) ON CONFLICT(id) DO UPDATE SET evidence=excluded.evidence",
+          )
           .run(
             id,
             e.repo,

@@ -1,6 +1,34 @@
 import { type Evidence, fingerprint, hash, type Kind, type Source } from "./contracts.js";
 import { blobHash, coverageManifest } from "./integrity.js";
 
+// GitHub embeds the whole repository in pull requests and cross-referenced events. These fields move with every star,
+// push or new issue, so items nobody touched would look changed. All other repository fields still count as a change.
+const REPOSITORY_ACTIVITY = [
+  "stargazers_count",
+  "watchers_count",
+  "watchers",
+  "forks_count",
+  "forks",
+  "open_issues_count",
+  "open_issues",
+  "network_count",
+  "subscribers_count",
+  "size",
+  "pushed_at",
+  "updated_at",
+];
+// GitHub computes these in the background, and again later for an open pull request that nobody touched.
+const MERGE_CHECK = ["mergeable", "mergeable_state", "rebaseable", "merge_commit_sha"];
+// Edits freshly parsed JSON in place. Both kinds of object are recognised by fields that only they have.
+function dropVolatileFields(value: any): any {
+  if (value === null || typeof value !== "object") return value;
+  if (typeof value.full_name === "string" && "stargazers_count" in value)
+    for (const key of REPOSITORY_ACTIVITY) delete value[key];
+  if ("mergeable_state" in value) for (const key of MERGE_CHECK) delete value[key];
+  for (const child of Object.values(value)) dropVolatileFields(child);
+  return value;
+}
+
 // This transport exposes only GET. Pagination follows Link, not item-count guesses.
 export class OperationsGitHub implements Source {
   health: Evidence["health"];
@@ -57,7 +85,10 @@ export class OperationsGitHub implements Source {
     }
     if (!response.ok) throw new Error(`GitHub read failed (${response.status}); inventory is incomplete`);
     const next = response.headers.get("link")?.match(/<([^>]+)>; rel="next"/)?.[1] ?? null;
-    const result = { data: await response.json(), next, etag: response.headers.get("etag") };
+    const body = await response.json();
+    // Git objects never change and can be large, so they are kept exactly as received.
+    const gitObject = /^\/repos\/[^/]+\/[^/]+\/git\//.test(url.pathname);
+    const result = { data: gitObject ? body : dropVolatileFields(body), next, etag: response.headers.get("etag") };
     if (cacheable) {
       const size = Buffer.byteLength(JSON.stringify(result));
       if (size <= 2 * 1024 * 1024) {
