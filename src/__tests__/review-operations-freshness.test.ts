@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { type Evidence, fingerprint, type Kind } from "../review-operations/contracts.js";
+import { type Account, type Evidence, fingerprint, type Kind } from "../review-operations/contracts.js";
 import { OperationsGitHub } from "../review-operations/github.js";
 import { blobHash, coverageProblems } from "../review-operations/integrity.js";
 import { reconcile, runOperations } from "../review-operations/runner.js";
@@ -11,6 +11,7 @@ import { OperationsStore } from "../review-operations/store.js";
 
 const repo = "example/project";
 const later = "2026-02-01T00:00:00Z";
+const today = new Date().toISOString();
 const sha = (text: string) => createHash("sha1").update(text).digest("hex");
 const cleanups: (() => void)[] = [];
 afterEach(() => {
@@ -60,6 +61,15 @@ const item = (number: number) => ({
   closed_at: null,
 });
 
+const file = (after: string) => ({
+  path: "a.ts",
+  type: "blob",
+  mode: "100644",
+  before: "old\n",
+  after,
+  patch: `@@ -1 +1 @@\n-old\n+${after}`,
+});
+
 // PR 1 and issue 2 on a fake GitHub. Tests change `world`, and the next request sees the change.
 function github({ crossReference = false } = {}) {
   const base = repository(repo);
@@ -82,15 +92,32 @@ function github({ crossReference = false } = {}) {
     issue: item(2),
     linkedIssue: { ...item(3), repository: base },
     mergeBase: sha("merge base"),
-    files: [{ path: "a.ts", before: "old\n", after: "new\n", patch: "@@ -1 +1 @@\n-old\n+new" }],
+    files: [file("new\n")],
+    // Numbers of further PRs. Each is a copy of PR 1 with its own head commit and file content, updated recently
+    // enough for an incremental scan to list it.
+    others: [] as number[],
     comments: [comment(1), comment(2)],
     timeline: [{ id: 11, event: "labeled", actor: { login: "reviewer" } }] as Record<string, unknown>[],
     reviews: [{ id: 21, user: { login: "reviewer" }, state: "APPROVED", submitted_at: "2026-01-02T00:00:00Z" }],
     ci: "success",
     listing: undefined as unknown[][] | undefined,
     beforeRequest: () => {},
+    fault: (_route: string): Response | Error | undefined => undefined,
     requests: 0,
   };
+  const pulls = () => [
+    { pull: world.pull, files: world.files },
+    ...world.others.map((number) => ({
+      pull: {
+        ...world.pull,
+        id: 100 + number,
+        number,
+        updated_at: today,
+        head: { sha: sha(`head ${number}`), repo: fork },
+      },
+      files: [file(`new ${number}\n`)],
+    })),
+  ];
   if (crossReference)
     world.timeline.push({
       event: "cross-referenced",
@@ -102,12 +129,12 @@ function github({ crossReference = false } = {}) {
   const respond = (route: string, page: number): unknown => {
     const git = /^git\/(commits|trees|blobs)\/(.+)$/.exec(route);
     if (git?.[1] === "commits") {
-      const side = git[2] === world.pull.head.sha ? "after" : "before";
-      const tree = world.files.map((f) => ({
+      const head = pulls().find((p) => p.pull.head.sha === git[2]);
+      const tree = (head?.files ?? world.files).map((f) => ({
         path: f.path,
-        type: "blob",
-        mode: "100644",
-        sha: blobHash(Buffer.from(f[side])),
+        type: f.type,
+        mode: f.mode,
+        sha: blobHash(Buffer.from(head ? f.after : f.before)),
       }));
       const id = sha(JSON.stringify(tree));
       trees.set(id, tree);
@@ -115,25 +142,27 @@ function github({ crossReference = false } = {}) {
     }
     if (git?.[1] === "trees") return { tree: trees.get(git[2]), truncated: false };
     if (git) {
-      const bytes = world.files
-        .flatMap((f) => [Buffer.from(f.before), Buffer.from(f.after)])
+      const bytes = pulls()
+        .flatMap((p) => p.files.flatMap((f) => [Buffer.from(f.before), Buffer.from(f.after)]))
         .find((b) => blobHash(b) === git[2])!;
       return { sha: git[2], size: bytes.length, encoding: "base64", content: bytes.toString("base64") };
     }
-    if (route === "pulls") return world.listing ? world.listing[page - 1] : [world.pull];
+    if (route === "pulls") return world.listing ? world.listing[page - 1] : pulls().map((p) => p.pull);
     if (route === "issues") return [world.issue];
-    if (route === "pulls/1") return world.pull;
     if (route === "issues/2") return world.issue;
-    if (route === "pulls/1/reviews") return world.reviews;
-    if (route === "pulls/1/files")
-      return world.files.map((f) => ({
+    const pull = /^pulls\/(\d+)(\/files|\/reviews)?$/.exec(route);
+    const found = pull && pulls().find((p) => p.pull.number === Number(pull[1]));
+    if (found && !pull[2]) return found.pull;
+    if (found && pull[2] === "/reviews") return world.reviews;
+    if (found)
+      return found.files.map((f) => ({
         filename: f.path,
         status: "modified",
         patch: f.patch,
         sha: blobHash(Buffer.from(f.after)),
       }));
-    if (/^issues\/\d\/comments$/.test(route)) return world.comments;
-    if (/^issues\/\d\/timeline$/.test(route)) return world.timeline;
+    if (/^issues\/\d+\/comments$/.test(route)) return world.comments;
+    if (/^issues\/\d+\/timeline$/.test(route)) return world.timeline;
     if (route.startsWith("compare/")) return { merge_base_commit: { sha: world.mergeBase } };
     if (/^commits\/.+\/status$/.test(route)) return { state: world.ci, statuses: [] };
     throw new Error(`Unmocked request ${route}`);
@@ -142,8 +171,12 @@ function github({ crossReference = false } = {}) {
     world.requests++;
     world.beforeRequest();
     const url = new URL(input);
+    const route = url.pathname.slice(`/repos/${repo}/`.length);
+    const fault = world.fault(route);
+    if (fault instanceof Error) throw fault;
+    if (fault) return fault;
     const page = Number(url.searchParams.get("page") ?? 1);
-    const body = JSON.stringify(respond(url.pathname.slice(`/repos/${repo}/`.length), page));
+    const body = JSON.stringify(respond(route, page));
     const headers: Record<string, string> = {};
     if (url.pathname.endsWith("/pulls") && world.listing && page < world.listing.length) {
       url.searchParams.set("page", String(page + 1));
@@ -156,15 +189,21 @@ function github({ crossReference = false } = {}) {
 type World = ReturnType<typeof github>["world"];
 type Change = [name: string, apply: (w: World) => void];
 
-function operations(client: () => OperationsGitHub, kind: Kind = "pr") {
+function operations(client: () => OperationsGitHub, kind: Kind = "pr", workers = 1) {
   const dir = mkdtempSync(join(tmpdir(), "prism-freshness-"));
   const store = new OperationsStore(join(dir, "v5.sqlite"));
   cleanups.push(() => {
     store.close();
     rmSync(dir, { recursive: true, force: true });
   });
-  const model = vi.fn(async () => ({
+  const model = vi.fn(async (_account: Account, _evidence: Evidence) => ({
     value: { summary: "Unverified", category: "human_review", findings: [], uncertainty: [] },
+  }));
+  const accounts = Array.from({ length: workers }, (_, i) => ({
+    id: `fake ${i}`,
+    model: "fake",
+    endpoint: "https://model.invalid",
+    keyEnv: "FAKE",
   }));
   const start = Date.now();
   return {
@@ -177,7 +216,7 @@ function operations(client: () => OperationsGitHub, kind: Kind = "pr") {
         store,
         source: client(),
         model,
-        accounts: [{ id: "fake", model: "fake", endpoint: "https://model.invalid", keyEnv: "FAKE" }],
+        accounts,
         repo,
         kind,
         runId: `run ${run}`,
@@ -346,6 +385,158 @@ describe("Evidence collected again with the same fingerprint", () => {
     store.release(job.id, "worker");
     expect(rows().jobs).toMatchObject([{ state: "completed_current", owner: null }]);
     observeAgain("2026-02-02T00:00:00.000Z");
+  });
+});
+
+const answer = (data: unknown, status = 200, headers: Record<string, string> = {}) =>
+  new Response(JSON.stringify(data), { status, headers });
+const newFile = `git/blobs/${blobHash(Buffer.from("new\n"))}`;
+const noAccess = () => answer({ message: "Resource not accessible" }, 403, { "x-ratelimit-remaining": "4999" });
+
+describe("A file that could not be read", () => {
+  it.each([
+    ["a server error", () => answer({}, 502)],
+    ["a dropped connection", () => new TypeError("fetch failed")],
+    ["a connection dropped inside a response", () => new TypeError("terminated")],
+    ["a timeout", () => new DOMException("The operation was aborted due to timeout", "TimeoutError")],
+  ])("is read again in the next run after %s", async (_name, fault) => {
+    const { world, client } = github();
+    const { model, reconcile, review, counts } = operations(client);
+    world.fault = (route) => (route === newFile ? fault() : undefined);
+    await reconcile(0);
+    await review(0);
+    expect(counts()).toEqual({ partial: 1 });
+    expect(model).not.toHaveBeenCalled();
+    world.fault = () => undefined;
+    await reconcile(1);
+    await review(1);
+    expect(counts()).toEqual({ completed_current: 1 });
+  });
+  it("costs one read per run and no model call while GitHub keeps failing, and other PRs are reviewed", async () => {
+    const { world, client } = github();
+    const { model, reconcile, review, counts } = operations(client);
+    world.others = [11, 12];
+    let reads = 0;
+    world.fault = (route) => {
+      if (route !== newFile) return undefined;
+      reads++;
+      return answer({}, 502);
+    };
+    for (const run of [0, 1, 2]) {
+      await reconcile(run);
+      await review(run);
+      expect(counts()).toEqual({ partial: 1, completed_current: 2 });
+      expect(reads).toBe(run + 1);
+    }
+    expect(new Set(model.mock.calls.map(([, evidence]) => evidence.number))).toEqual(new Set([11, 12]));
+  });
+  it.each<Change>([
+    ["is binary", (w) => Object.assign(w.files[0], { after: "a\0b" })],
+    ["is a submodule", (w) => Object.assign(w.files[0], { type: "commit", mode: "160000" })],
+    [
+      "has the wrong checksum",
+      (w) => {
+        w.fault = (route) =>
+          route === newFile
+            ? answer({ sha: newFile.slice(10), size: 5, encoding: "base64", content: "d3Jvbmc=" })
+            : undefined;
+      },
+    ],
+    [
+      "is in a truncated folder listing",
+      (w) => {
+        w.fault = (route) => (route.startsWith("git/trees/") ? answer({ tree: [], truncated: true }) : undefined);
+      },
+    ],
+    [
+      "does not exist on GitHub",
+      (w) => {
+        w.fault = (route) => (route === newFile ? answer({}, 404) : undefined);
+      },
+    ],
+    [
+      "is refused by GitHub",
+      (w) => {
+        w.fault = (route) => (route === newFile ? noAccess() : undefined);
+      },
+    ],
+  ])("is left alone when it %s", async (_name, apply) => {
+    const { world, client } = github();
+    const { reconcile, review, counts } = operations(client);
+    apply(world);
+    await reconcile(0);
+    await review(0);
+    await reconcile(1);
+    expect(counts()).toEqual({ partial: 1 });
+    const requests = world.requests;
+    await review(1);
+    expect(world.requests).toBe(requests);
+  });
+  it("does not block the PRs behind it when GitHub always refuses it", async () => {
+    const { world, client } = github();
+    const { reconcile, review, counts } = operations(client);
+    world.others = [11, 12];
+    world.fault = (route) => (route === newFile ? noAccess() : undefined);
+    await reconcile(0);
+    await review(0);
+    expect(counts()).toEqual({ partial: 1, completed_current: 2 });
+    world.others = [11, 12, 13];
+    await reconcile(1);
+    await review(1);
+    expect(counts()).toEqual({ partial: 1, completed_current: 3 });
+  });
+});
+
+describe("A rate limit", () => {
+  it.each([
+    ["429", () => answer({}, 429)],
+    ["403 without remaining requests", () => answer({}, 403, { "x-ratelimit-remaining": "0" })],
+    ["403 with retry-after", () => answer({}, 403, { "retry-after": "30" })],
+    ["403 that only says so", () => answer({ message: "You have exceeded a secondary rate limit." }, 403)],
+  ])("on a file (%s) parks the PR until the next run", async (_name, limit) => {
+    const { world, client } = github();
+    const { store, reconcile, review, counts } = operations(client);
+    world.fault = (route) => (route === newFile ? limit() : undefined);
+    await reconcile(0);
+    await review(0);
+    expect(store.jobs(repo, "pr").map((j) => [j.state, j.reason])).toEqual([["partial", "github_cooldown"]]);
+    world.fault = () => undefined;
+    await reconcile(1);
+    await review(1);
+    expect(counts()).toEqual({ completed_current: 1 });
+  });
+  it.each([
+    ["while they collect evidence", 1],
+    ["between their model calls", 5],
+  ])("stops three workers %s, and every PR finishes in the next run", async (_name, position) => {
+    const { world, client } = github();
+    const { reconcile, review, counts } = operations(client, "pr", 3);
+    world.others = [11, 12];
+    let reads = 0;
+    world.fault = (route) =>
+      route.endsWith("/reviews") && ++reads === position
+        ? answer({}, 403, { "x-ratelimit-remaining": "0" })
+        : undefined;
+    await reconcile(0);
+    await review(0);
+    expect(counts()).toEqual({ partial: 3 });
+    await reconcile(1);
+    await review(1);
+    expect(counts()).toEqual({ completed_current: 3 });
+  });
+  it("is not assumed for a token that may not read contents: one PR waits, and all finish once it may", async () => {
+    const { world, client } = github();
+    const { model, reconcile, review, counts } = operations(client);
+    world.others = [11, 12];
+    world.fault = (route) => (/^(compare|git)\//.test(route) ? noAccess() : undefined);
+    await reconcile(0);
+    await review(0);
+    expect(counts()).toEqual({ partial: 1, pending: 2 });
+    expect(model).not.toHaveBeenCalled();
+    world.fault = () => undefined;
+    await reconcile(1);
+    await review(1);
+    expect(counts()).toEqual({ completed_current: 3 });
   });
 });
 

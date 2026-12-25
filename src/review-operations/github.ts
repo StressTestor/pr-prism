@@ -29,6 +29,18 @@ function dropVolatileFields(value: any): any {
   return value;
 }
 
+// How a "Source unavailable" limitation ends when GitHub or the connection failed and the file itself may be fine.
+const READ_FAULT =
+  /: (GitHub read failed \(5\d\d\); inventory is incomplete|fetch failed|terminated|The operation was aborted due to timeout)$/;
+// A 403 can be a rate limit or a refusal. Secondary limits may carry neither header and only say so in the body.
+async function isRateLimit(response: Response): Promise<boolean> {
+  return (
+    response.headers.get("x-ratelimit-remaining") === "0" ||
+    response.headers.get("retry-after") !== null ||
+    /rate limit/i.test(await response.text())
+  );
+}
+
 // This transport exposes only GET. Pagination follows Link, not item-count guesses.
 export class OperationsGitHub implements Source {
   health: Evidence["health"];
@@ -48,11 +60,15 @@ export class OperationsGitHub implements Source {
     const url = new URL(route, this.api);
     if (url.origin !== new URL(this.api).origin || !url.pathname.startsWith("/repos/"))
       throw new Error("Untrusted GitHub pagination URL");
+    const gitObject = /^\/repos\/[^/]+\/[^/]+\/git\/(commits|trees|blobs)\//.test(url.pathname);
     const cacheable = /\/git\/(commits|trees|blobs)\/[0-9a-f]{40}$/.test(url.pathname) && !etag;
     const cached = cacheable ? this.immutable.get(url.href) : undefined;
     if (cached) return cached;
     if (Date.now() < this.cooldownUntil)
-      throw new Error(`GitHub cooldown until ${new Date(this.cooldownUntil).toISOString()}; inventory is incomplete`);
+      throw Object.assign(
+        new Error(`GitHub cooldown until ${new Date(this.cooldownUntil).toISOString()}; inventory is incomplete`),
+        { retryAt: this.cooldownUntil },
+      );
     const response = await this.request(url, {
       method: "GET",
       headers: {
@@ -68,7 +84,8 @@ export class OperationsGitHub implements Source {
       reset: response.headers.get("x-ratelimit-reset"),
     };
     if (response.status === 304 && etag) return { data: null, next: null, notModified: true, etag };
-    if (response.status === 403 || response.status === 429) {
+    // A refused Git object concerns one file and must not stop the run, or that file would block the queue for good.
+    if (response.status === 429 || (response.status === 403 && (!gitObject || (await isRateLimit(response))))) {
       const retry = response.headers.get("retry-after");
       const delay = retry
         ? Number.isFinite(Number(retry))
@@ -87,7 +104,6 @@ export class OperationsGitHub implements Source {
     const next = response.headers.get("link")?.match(/<([^>]+)>; rel="next"/)?.[1] ?? null;
     const body = await response.json();
     // Git objects never change and can be large, so they are kept exactly as received.
-    const gitObject = /^\/repos\/[^/]+\/[^/]+\/git\//.test(url.pathname);
     const result = { data: gitObject ? body : dropVolatileFields(body), next, etag: response.headers.get("etag") };
     if (cacheable) {
       const size = Buffer.byteLength(JSON.stringify(result));
@@ -277,6 +293,8 @@ export class OperationsGitHub implements Source {
           headMode: after?.mode ?? null,
         };
       } catch (error) {
+        // A rate limit is no property of this file. It ends the collection, and the item is resumed after the cooldown.
+        if ((error as { retryAt?: number }).retryAt) throw error;
         limitations.push(
           `Source unavailable for ${file.path}: ${error instanceof Error ? error.message : "unverified"}`,
         );
@@ -285,6 +303,8 @@ export class OperationsGitHub implements Source {
   }
   async probe(evidence: Evidence): Promise<boolean> {
     if (!evidence.health?.probes?.length) return true;
+    // Such a review can become complete without any change on GitHub, so its evidence is collected again.
+    if (evidence.limitations.some((limitation) => READ_FAULT.test(limitation))) return true;
     for (const previous of evidence.health.probes) {
       if (!new URL(previous.route, this.api).pathname.startsWith(`${this.root(evidence.repo)}/`))
         throw new Error("Invalid probe scope");
