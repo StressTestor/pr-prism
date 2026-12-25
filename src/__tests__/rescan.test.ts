@@ -881,6 +881,7 @@ describe("repeat scan", () => {
       for (const opts of [{}, { full: true }, { useRest: true }, {}]) {
         await scan(opts);
         expect(stderr).not.toContain("reads everything again");
+        if (!opts.useRest) expect(stderr).toMatch(/40 more open PRs than it returned.* due a day after/);
       }
       for (let i = 0; i < 3; i++) {
         github.now += DAY;
@@ -896,6 +897,31 @@ describe("repeat scan", () => {
       neverListed = 40;
       await scan();
       expect(stderr).toMatch(/40 open PRs.* reads everything again/);
+    });
+
+    it.each([
+      [40, 0.9, 0],
+      [40, 1.1, 3],
+      [0, 1.1, 0],
+    ])("with %i PRs that GitHub never lists, reads everything again after a day (%d days later)", async (neverListed, days, listPages) => {
+      vi.useFakeTimers({ now: new Date("2026-12-24T18:00:00Z"), toFake: ["Date"] });
+      fill(250, 5);
+      github.intercept = async (request, _count, answer) => {
+        if (request.kind !== "prs") return;
+        const body = await answer().json();
+        body.data.repository.pullRequests.totalCount += neverListed;
+        return json(body);
+      };
+      await scan();
+      await scan({ full: true });
+      vi.setSystemTime(Date.now() + days * DAY);
+
+      await scan();
+
+      if (listPages > 0) {
+        expect([count("prs"), count("nodes")]).toEqual([listPages, 0]);
+        expect(stderr).toMatch(/none in the last day/);
+      } else expect(count("nodes")).toBeGreaterThan(0);
     });
 
     it("does not take PRs that close while it runs for missing ones", async () => {
@@ -1095,7 +1121,10 @@ describe("repeat scan", () => {
     expect(store.getMeta(`scan_record:${REPO}`)).toBe(record);
     spy.mockRestore();
 
-    expect(await scan()).toEqual({ newItems: 7, skipped: 33, total: 40 });
+    // how many were stored before that depends on the batches
+    const { newItems, skipped, total } = await scan();
+    expect(newItems).toBeGreaterThanOrEqual(7);
+    expect([newItems + skipped, total]).toEqual([40, 40]);
     expect([...prs, ...issues].filter((item) => row(item).title === "edited")).toHaveLength(10);
   });
 });

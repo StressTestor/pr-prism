@@ -34,6 +34,7 @@ export class GitHubClient {
   private repo: string;
   private rateLimiter: RateLimiter;
   private gate: WriteGate;
+  private hadAnswer = false;
 
   private sleepFn?: (ms: number) => Promise<void>;
 
@@ -86,7 +87,14 @@ export class GitHubClient {
   }
 
   async withBackoff<T>(fn: (attempt: number, retry: RetryInfo) => Promise<T>): Promise<T> {
-    return withRetryBackoff(fn, () => this.rateLimiter.get(), this.sleepFn);
+    const result = await withRetryBackoff(
+      fn,
+      () => this.rateLimiter.get(),
+      this.sleepFn,
+      () => this.hadAnswer,
+    );
+    this.hadAnswer = true;
+    return result;
   }
 
   // ── GraphQL methods ───────────────────────────────────────────

@@ -44,10 +44,17 @@ export function rateLimitWaitSeconds(err: any): number | undefined {
 const isRateLimitError = (e: any) =>
   e?.type === "RATE_LIMITED" || e?.type === "RATE_LIMIT" || e?.code === "graphql_rate_limit";
 
+/** Longest wait for a new hourly budget before the first answer. Later there is work to lose, so any wait is worth it. */
+const MAX_FIRST_WAIT_SECONDS = 60;
+
+const hourlyBudgetIsEmpty = (err: any) => (err.response?.headers ?? err.headers)?.["x-ratelimit-remaining"] === "0";
+
+/** `hadAnswer` tells whether GitHub has answered anything yet. */
 export async function withRetryBackoff<T>(
   fn: (attempt: number, retry: RetryInfo) => Promise<T>,
   getRateLimit?: () => RateLimitInfo,
   sleepFn: (ms: number) => Promise<void> = (ms) => new Promise((r) => setTimeout(r, ms)),
+  hadAnswer: () => boolean = () => true,
 ): Promise<T> {
   let reason: RetryReason | undefined;
   for (let attempt = 0; attempt < 5; attempt++) {
@@ -70,6 +77,16 @@ export async function withRetryBackoff<T>(
       // Refused over a rate limit: wait as long as GitHub says and retry
       const waitSeconds = rateLimitWaitSeconds(err);
       if (waitSeconds !== undefined) {
+        if (waitSeconds > MAX_FIRST_WAIT_SECONDS && hourlyBudgetIsEmpty(err) && !hadAnswer()) {
+          const resetAt = new Date(Date.now() + waitSeconds * 1000);
+          const time = resetAt.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+          throw new ProviderError(
+            "GitHub",
+            `Hourly API budget used up until ${time}`,
+            "Run the command again after that",
+            err.status,
+          );
+        }
         if (attempt === 4) {
           throw new ProviderError(
             "GitHub",

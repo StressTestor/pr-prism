@@ -1,12 +1,15 @@
 import { Octokit } from "@octokit/rest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ProviderError } from "../errors.js";
+import { GitHubClient } from "../github/client.js";
 import { withRetryBackoff } from "../github/retry.js";
 
 const SECONDARY = "You have exceeded a secondary rate limit. Please wait a few minutes before you try again.";
 
+type Answer = { status: number; body: unknown; headers?: Record<string, string> };
+
 /** Sends one GraphQL request through the real octokit, so errors have the shape the app meets in production. */
-function graphqlAnswering(...answers: Array<{ status: number; body: unknown; headers?: Record<string, string> }>) {
+function graphqlAnswering(...answers: Answer[]) {
   const fetch = vi.fn(async () => {
     const { status, body, headers } = answers.shift()!;
     return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", ...headers } });
@@ -88,6 +91,48 @@ describe("GitHub refusals over a rate limit", () => {
     await withRetryBackoff(send, fullBudget, sleep);
 
     expect(sleep.mock.calls).toEqual([[20 * 60_000 + 1000]]);
+  });
+
+  describe("a client whose hourly budget is used up", () => {
+    const refusedUntil = (reset: string): Answer => ({
+      status: 403,
+      body: { message: "API rate limit exceeded for user ID 1." },
+      headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(Date.parse(reset) / 1000) },
+    });
+    const sleep = vi.fn(async () => {});
+    const client = () => new GitHubClient("token", "owner", "repo", undefined, sleep);
+    beforeEach(() => {
+      sleep.mockClear();
+      vi.useFakeTimers({ now: new Date("2026-12-24T18:00:00Z"), toFake: ["Date"] });
+    });
+
+    it("says when to come back if GitHub has not answered anything yet", async () => {
+      const { fetch, send } = graphqlAnswering(refusedUntil("2026-12-24T18:20:00Z"), OK);
+      const time = new Date("2026-12-24T18:20:01Z").toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+
+      await expect(client().withBackoff(send)).rejects.toThrow(`Hourly API budget used up until ${time}`);
+
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(sleep).not.toHaveBeenCalled();
+    });
+
+    it("waits until the reset if GitHub has answered before", async () => {
+      const { send } = graphqlAnswering(OK, refusedUntil("2026-12-24T18:20:00Z"), OK);
+      const github = client();
+      await github.withBackoff(send);
+
+      await github.withBackoff(send);
+
+      expect(sleep.mock.calls).toEqual([[20 * 60_000 + 1000]]);
+    });
+
+    it("waits for a reset that is less than a minute away", async () => {
+      const { send } = graphqlAnswering(refusedUntil("2026-12-24T18:00:30Z"), OK);
+
+      await client().withBackoff(send);
+
+      expect(sleep.mock.calls).toEqual([[31_000]]);
+    });
   });
 
   it("still reports a plain 403 as a missing scope, at once", async () => {

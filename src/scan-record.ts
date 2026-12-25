@@ -10,6 +10,8 @@ const RECORD_VERSION = 1;
 const OVERLAP_MS = 10 * 60_000;
 /** Less than a week: a weekly job starts before a week has passed since the end of its last full pass. */
 const FULL_PASS_DAYS = 6.5;
+/** While GitHub counts PRs that it does not return, look for them more often. */
+const FULL_PASS_DAYS_WITH_UNLISTED_PRS = 1;
 
 const ScanRecordSchema = z.object({
   version: z.literal(RECORD_VERSION),
@@ -56,8 +58,9 @@ export function planScan(store: VectorStore, repo: string, maxItems: number, ful
     return { fullPassBecause: `max_prs is ${maxItems} now, was ${record.maxItems}` };
   }
   const ageDays = (Date.now() - Date.parse(record.fullPassAt)) / (24 * 3_600_000);
-  if (ageDays < 0 || ageDays > FULL_PASS_DAYS) {
-    return { fullPassBecause: `none in the last ${FULL_PASS_DAYS} days` };
+  const maxDays = record.unlistedPRs > 0 ? FULL_PASS_DAYS_WITH_UNLISTED_PRS : FULL_PASS_DAYS;
+  if (ageDays < 0 || ageDays > maxDays) {
+    return { fullPassBecause: `none in the last ${maxDays === 1 ? "day" : `${maxDays} days`}` };
   }
 
   const withoutVector = new Set(store.getIdsWithoutEmbedding(repo));
@@ -114,7 +117,8 @@ export function seenInFull(
 
 /**
  * Call last, once every item is stored: the next scan trusts that nothing before the record is missing. When this scan
- * cannot vouch for that it leaves no record, so that the next one reads everything, and returns why.
+ * cannot vouch for that it leaves no record, so that the next one reads everything. Returns what the user should know
+ * about open items that GitHub left out.
  */
 export function saveScanRecord(
   store: VectorStore,
@@ -126,16 +130,17 @@ export function saveScanRecord(
   const endedEarly = Object.entries(seen.lists).filter(([, end]) => !end.complete);
   if (endedEarly.length > 0) {
     dropScanRecord(store, repo);
-    return `GitHub's list of open ${endedEarly.map(([name]) => name).join(" and ")} ended early`;
+    return `GitHub's list of open ${endedEarly.map(([name]) => name).join(" and ")} ended early, so the next scan reads everything again`;
   }
   const { unlistedPRs } = readRecord(store, repo);
   // A PR that opens or moves up during the minutes of a full pass is not in it, but the next scan finds it and does the
   // stricter check. There, only what happens between two answers of GitHub can make a difference.
   const onePercent = Math.ceil(seen.openPRs.length / 100);
-  if (seen.missingPRs > unlistedPRs + (previous ? Math.min(5, onePercent) : onePercent)) {
+  const tolerance = previous ? Math.min(5, onePercent) : onePercent;
+  if (seen.missingPRs > unlistedPRs + tolerance) {
     // If the full pass that follows does not get them either, GitHub never lists them
     dropScanRecord(store, repo, seen.missingPRs);
-    return `${seen.missingPRs} open PRs were missing from GitHub's answers`;
+    return `${seen.missingPRs} open PRs were missing from GitHub's answers, so the next scan reads everything again`;
   }
 
   const now = new Date().toISOString();
@@ -151,6 +156,9 @@ export function saveScanRecord(
     fullPassAt: previous?.fullPassAt ?? now,
   };
   store.setMeta(metaKey(repo), JSON.stringify(record));
+  if (seen.missingPRs > tolerance) {
+    return `GitHub counts ${seen.missingPRs} more open PRs than it returned. The next full scan is due a day after the last one`;
+  }
 }
 
 /** Makes the next default scan a full pass. */

@@ -377,14 +377,14 @@ export async function runScan(
   }
 
   store.setMeta("last_embed_date", new Date().toISOString());
-  const gap = plan && seen && saveScanRecord(store, repoFull, config.max_prs, seen, plan.record);
+  const leftOut = plan && seen && saveScanRecord(store, repoFull, config.max_prs, seen, plan.record);
 
   let embedMsg = `Embedded ${newItems.length} new items (${skipped} unchanged, ${total} total)`;
   if (zeroVectors > 0) {
     embedMsg += chalk.yellow(` (${zeroVectors} failed with zero vectors — excluded from clustering)`);
   }
   embedSpinner.succeed(embedMsg);
-  if (gap) ora().warn(`${gap}, so the next scan reads everything again`);
+  if (leftOut) ora().warn(leftOut);
 
   const stats = store.getStats(repoFull);
 

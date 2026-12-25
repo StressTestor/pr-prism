@@ -111,7 +111,7 @@ it reads everything again, and says why, when:
 - there's no finished scan to build on, or the last one used `--rest`
 - github left something out last time: a list broke off, or open PRs were missing
 - `max_prs` changed
-- the last full pass is over 6.5 days old, so a weekly job always gets one
+- the last full pass is over 6.5 days old, so a weekly job always gets one. it's one day while github counts more open PRs than it returns
 - you run `prism scan --full`
 
 with `--since`, `--state` or `--rest` it reads the whole range you asked for every time.
@@ -125,7 +125,7 @@ some things wait for the next full pass:
 - items that github hid for a while (a flagged account, say) and shows again with their old update time
 - diff size and test files of a PR when only its base branch moved
 
-if github refuses with a rate limit, the scan waits as long as it's told and goes on one request at a time. nothing in your database changes until everything is fetched.
+if github refuses with a rate limit, the scan waits as long as it's told and goes on one request at a time. if your hourly budget is already used up when it starts, it exits and says when to come back. nothing in your database changes until everything is fetched.
 
 ## zero cost setup
 
