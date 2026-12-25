@@ -25,7 +25,7 @@ import {
   type TriagePlanInputEntry,
 } from "../../housekeeping/triage-plan.js";
 import { createPipelineContext } from "../../pipeline.js";
-import { DurableReviewQueue } from "../../review-queue.js";
+import { DurableReviewQueue, type EnqueueReviewJobInput } from "../../review-queue.js";
 import type { PRItem } from "../../types.js";
 import { getDatabasePath, getDecisionsDatabasePath, getQueueDatabasePath } from "../shared/paths.js";
 import { openDecisionStore } from "../shared/stores.js";
@@ -420,7 +420,7 @@ export function registerHousekeepingCommand(program: Command): void {
         if (opts.seedQueue) {
           const queue = new DurableReviewQueue(queueDbPath);
           try {
-            let seededCount = 0;
+            const jobs: EnqueueReviewJobInput[] = [];
             const reviewEntries = plan.entries.filter(
               (e) =>
                 e.actionGroup === "LIGHT_REVIEW" ||
@@ -474,7 +474,7 @@ export function registerHousekeepingCommand(program: Command): void {
                 (entry.itemType === "pr" ? 500 : 0) +
                 Math.max(0, 100 - entry.rank);
 
-              queue.enqueueJob({
+              jobs.push({
                 repo: entry.repo,
                 itemType: entry.itemType,
                 itemNumber: entry.number,
@@ -491,8 +491,8 @@ export function registerHousekeepingCommand(program: Command): void {
                   actionSignal: entry.actionSignal,
                 },
               });
-              seededCount++;
             }
+            const seededCount = queue.enqueueJobs(jobs).length;
             console.log(chalk.green(`✓ Seeded ${seededCount} review job(s) into queue: ${queueDbPath}`));
             if (seededCount === 0 && !opts.jevRouting) {
               console.log(
@@ -695,7 +695,7 @@ export function registerHousekeepingCommand(program: Command): void {
         if (opts.seedQueue) {
           const queue = new DurableReviewQueue(queueDbPath);
           try {
-            let seededCount = 0;
+            const jobs: EnqueueReviewJobInput[] = [];
             const reviewEntries = plan.entries.filter(
               (e) =>
                 e.actionGroup === "LIGHT_REVIEW" ||
@@ -749,7 +749,7 @@ export function registerHousekeepingCommand(program: Command): void {
                 (entry.itemType === "pr" ? 500 : 0) +
                 Math.max(0, 100 - entry.rank);
 
-              queue.enqueueJob({
+              jobs.push({
                 repo: entry.repo,
                 itemType: entry.itemType,
                 itemNumber: entry.number,
@@ -766,8 +766,8 @@ export function registerHousekeepingCommand(program: Command): void {
                   actionSignal: entry.actionSignal,
                 },
               });
-              seededCount++;
             }
+            const seededCount = queue.enqueueJobs(jobs).length;
             console.log(chalk.green(`✓ Seeded ${seededCount} review job(s) into queue: ${queueDbPath}`));
             if (seededCount === 0 && !opts.jevRouting) {
               console.log(

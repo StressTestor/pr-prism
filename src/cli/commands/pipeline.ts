@@ -28,7 +28,7 @@ import {
 import { generateBacklogJson, generateBacklogReport } from "../../maintainer/reports.js";
 import { buildWorklist } from "../../maintainer/worklist.js";
 import { createPipelineContext } from "../../pipeline.js";
-import { DurableReviewQueue } from "../../review-queue.js";
+import { DurableReviewQueue, type EnqueueReviewJobInput } from "../../review-queue.js";
 import type { PRItem } from "../../types.js";
 import { getDatabasePath, getDecisionsDatabasePath, getQueueDatabasePath } from "../shared/paths.js";
 import { resolveRepoOrThrow } from "../shared/repo.js";
@@ -481,7 +481,7 @@ export function registerPipelineCommand(program: Command): void {
           if (opts.seedQueue) {
             const queue = new DurableReviewQueue(queueDbPath);
             try {
-              let seededCount = 0;
+              const jobs: EnqueueReviewJobInput[] = [];
               const reviewEntries = plan.entries.filter(
                 (e) =>
                   e.actionGroup === "LIGHT_REVIEW" ||
@@ -535,7 +535,7 @@ export function registerPipelineCommand(program: Command): void {
                   (entry.itemType === "pr" ? 500 : 0) +
                   Math.max(0, 100 - entry.rank);
 
-                queue.enqueueJob({
+                jobs.push({
                   repo: entry.repo,
                   itemType: entry.itemType,
                   itemNumber: entry.number,
@@ -552,8 +552,8 @@ export function registerPipelineCommand(program: Command): void {
                     actionSignal: entry.actionSignal,
                   },
                 });
-                seededCount++;
               }
+              const seededCount = queue.enqueueJobs(jobs).length;
               s.succeed(`Stage 7 complete: Triage plan saved, seeded ${seededCount} review jobs into queue`);
               if (seededCount === 0 && !opts.jevRouting) {
                 console.log(
