@@ -40,7 +40,7 @@ src/                    # CLI tool (published to npm as prism-triage)
     client.ts           # GitHubClient: holds the write gate (dry-run default), delegates to graphql/ and rest/
     retry.ts            # backoff + retry; 401 fails immediately, never retried
     rate-limit.ts       # rate-limit tracking
-    graphql/            # paginated PR/issue queries (adaptive page size on GraphQL errors)
+    graphql/            # paginated PR/issue queries (adaptive page size on GraphQL errors), author merge counts (25 per request, 2 requests at once)
     rest/               # REST fallbacks: PRs, issues, diffs, file content, labels
     normalization/      # one shape for REST and GraphQL: PR state, closedAt, CI rollup, bot authors, closing refs, test files
   maintainer/           # maintainer workbench: worklists, findings, deterministic draft comments, reports
@@ -67,7 +67,7 @@ src/                    # CLI tool (published to npm as prism-triage)
   relations.ts          # classifyClusterRelation(): deterministic member-relationship label per cluster (pr-issue-linked/-unlinked via github closing edges, prs-only, issues-only) + resolved in-cluster closingEdges; relation omitted when any member PR predates the closesIssues scan field (absent = unknown, never "closes nothing")
   similarity.ts         # exact cosine + zero-vector guard
   sanitize.ts           # title/theme emit sanitizer: strip control/ANSI, escape markdown table cells (row-injection defense)
-  scorer.ts             # 7 quality signals: tests, CI, diff size, author history, etc. hasTests credit is gated on CI (a red build earns no test credit - failing tests are not coverage)
+  scorer.ts             # 7 quality signals: tests, CI, diff size, author history, etc. hasTests credit is gated on CI (a red build earns no test credit - failing tests are not coverage). Merge counts of the 50 most frequent authors are cached for 24 h; a failed lookup scores as 0 in that run and is not cached
   starmap.ts            # stable star-map JSON contract: clusters + minSim/confidence/partition/contested+runnerUp + tracker(original bug + fix/duplicate candidates) + item state (open/closed/merged) + relation/closingEdges/closes (deterministic, from relations.ts) + embeddingModel/provider/dims/configHash + node ids + (repo,number) join key
   housekeeping.ts       # editable markdown manifest: tracker + paste-ready close checklist + loose-as-buckets (no auto-writes)
   vision.ts             # chunked vision doc embedding, alignment scoring
