@@ -76,6 +76,26 @@ describe("Dashboard observations", () => {
     expect(active.requests.reserved).toBe(4);
     expect(renderSnapshot(active)).toContain("batch 4/4");
   });
+  it("says why items failed or wait, and what the user can do", () => {
+    const store = setup();
+    for (let n = 1; n <= 5; n++) store.put({ ...e, number: n, body: "short" });
+    const id = (n: number) => store.jobs(e.repo, e.kind).find((j) => j.number === n)!.id;
+    store.set(id(1), "failed", "provider_refused");
+    store.set(id(2), "failed", "provider_refused");
+    store.set(id(3), "partial", "github_window_exceeded");
+    store.set(id(4), "pending", "retry_after_failure");
+    const snap = store.snapshot(e.repo, e.kind);
+    expect(snap.reasons).toEqual([
+      { state: "failed", reason: "provider_refused", items: 2 },
+      { state: "partial", reason: "github_window_exceeded", items: 1 },
+      { state: "pending", reason: "retry_after_failure", items: 1 },
+    ]);
+    const lines = renderSnapshot(snap).split("\n");
+    expect(lines).toContainEqual(expect.stringMatching(/^2 failed: .*\bkey\b.*\bcredit\b/));
+    expect(lines).toContainEqual(expect.stringMatching(/^1 partial: .*token with a higher limit/));
+    expect(lines).toContainEqual(expect.stringMatching(/^1 pending: .*next run/));
+    expect(lines.every((line) => line.length < 120)).toBe(true);
+  });
   it("distinguishes latest stale/missing work, partial legacy claims, external resolution and crash uncertainty", () => {
     const store = setup();
     const first = store.put(e);

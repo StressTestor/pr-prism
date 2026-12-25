@@ -24,6 +24,11 @@ export class LeaseLostError extends Error {
     this.name = "LeaseLostError";
   }
 }
+// Failed jobs with these reasons can succeed later without new evidence. The model's own answer is none of them.
+const RETRYABLE_FAILURES = ["remote_or_export_failure", "provider_refused", "github_window_exceeded"];
+// How the error starts when the provider refuses the account: wrong key, no credit or no access. The brackets mean the
+// same in a regular expression and in GLOB.
+export const PROVIDER_REFUSAL = "Provider HTTP 40[123]";
 // Partial jobs with these reasons are claimable again; any other partial reason needs new evidence.
 export const RESUMABLE_PARTIAL_REASONS = [
   "budget_stop",
@@ -31,6 +36,7 @@ export const RESUMABLE_PARTIAL_REASONS = [
   "recovered_checkpoint",
   "transient_failure",
   "github_cooldown",
+  "github_window_exceeded",
 ] as const;
 const resumableSql = RESUMABLE_PARTIAL_REASONS.map((r) => `'${r}'`).join(",");
 // What a snapshot keeps of one job's evidence. The evidence can be megabytes per item, so the parsed object is
@@ -114,8 +120,12 @@ export class OperationsStore {
             e.state === "open" ? "evidence_changed" : e.state,
           );
         }
+        // The same id means the same fingerprint, so only observedAt and health can differ. Keeping the old ones
+        // would leave outdated probe digests in place and send a finished item back on every reconciliation.
         this.db
-          .prepare("INSERT OR IGNORE INTO v5_jobs VALUES(?,?,?,?,?,?,?,?,NULL,NULL)")
+          .prepare(
+            "INSERT INTO v5_jobs VALUES(?,?,?,?,?,?,?,?,NULL,NULL) ON CONFLICT(id) DO UPDATE SET evidence=excluded.evidence",
+          )
           .run(
             id,
             e.repo,
@@ -177,11 +187,14 @@ export class OperationsStore {
       .transaction(() => {
         const now = Date.now();
         this.recover(repo, kind, now);
-        const job = this.db
-          .prepare(
-            `SELECT * FROM v5_jobs WHERE repo=? AND kind=? AND (state='pending' OR (state='partial' AND reason IN (${resumableSql}))) AND number NOT IN (SELECT value FROM json_each(?)) AND owner IS NULL AND NOT EXISTS (SELECT 1 FROM v5_jobs live WHERE live.repo=v5_jobs.repo AND live.kind=v5_jobs.kind AND live.number=v5_jobs.number AND live.owner IS NOT NULL AND live.expires>?) AND id IN (SELECT id FROM v5_current WHERE repo=v5_jobs.repo AND kind=v5_jobs.kind) ORDER BY number,id LIMIT 1`,
-          )
-          .get(repo, kind, JSON.stringify(exclude), now) as Job | undefined;
+        const open = `SELECT * FROM v5_jobs WHERE repo=? AND kind=? AND (state='pending' OR (state='partial' AND reason IN (${resumableSql}))) AND number NOT IN (SELECT value FROM json_each(?)) AND owner IS NULL AND NOT EXISTS (SELECT 1 FROM v5_jobs live WHERE live.repo=v5_jobs.repo AND live.kind=v5_jobs.kind AND live.number=v5_jobs.number AND live.owner IS NOT NULL AND live.expires>?) AND id IN (SELECT id FROM v5_current WHERE repo=v5_jobs.repo AND kind=v5_jobs.kind)`;
+        const next = (rest: string) =>
+          this.db.prepare<unknown[], Job>(`${open} AND ${rest} LIMIT 1`).get(repo, kind, JSON.stringify(exclude), now);
+        // Jobs too large for one rate-limit window come after all others: first those still in progress (partial), then
+        // those that had to rest (pending). One query with a sort would evaluate every open job on each claim.
+        const job =
+          next("reason IS NOT 'github_window_exceeded' ORDER BY number,id") ??
+          next("reason='github_window_exceeded' ORDER BY state,number,id");
         if (job)
           this.db
             .prepare("UPDATE v5_jobs SET owner=?,expires=?,state='active' WHERE id=?")
@@ -207,6 +220,22 @@ export class OperationsStore {
           else if (outcome === "resumed") resumed++;
         }
         return { resumed, uncertain };
+      })
+      .immediate();
+  }
+  // Gives failed jobs another chance once their last failure is old enough. A job keeps its id, so finished batches are
+  // reused, and the runner compares the evidence with GitHub again before it pays for or completes anything.
+  retryFailed(repo: string, kind: Kind, failedBefore: number): number {
+    return this.db
+      .transaction(() => {
+        const due = this.db
+          .prepare(
+            "SELECT j.id,j.reason FROM v5_current c JOIN v5_jobs j ON j.id=c.id WHERE c.repo=? AND c.kind=? AND j.state='failed' AND j.owner IS NULL AND j.reason IN (SELECT value FROM json_each(?)) AND j.id NOT IN (SELECT job FROM v5_events WHERE kind='failed' AND observed>?)",
+          )
+          .all(repo, kind, JSON.stringify(RETRYABLE_FAILURES), failedBefore) as Pick<Job, "id" | "reason">[];
+        for (const { id, reason } of due)
+          this.set(id, "pending", reason === "github_window_exceeded" ? reason : "retry_after_failure");
+        return due.length;
       })
       .immediate();
   }
@@ -244,10 +273,13 @@ export class OperationsStore {
       })
       .immediate();
   }
-  // Paid attempts that failed with a known outcome for this evidence version (one job id).
+  // Paid attempts that failed with a known outcome for this evidence version (one job id). A refused account says
+  // nothing about the item, so refusals do not count.
   paidFailures(id: string): number {
     return (
-      this.db.prepare("SELECT COUNT(*) n FROM v5_attempts WHERE job=? AND state='failed'").get(id) as { n: number }
+      this.db
+        .prepare("SELECT COUNT(*) n FROM v5_attempts WHERE job=? AND state='failed' AND result NOT GLOB ?")
+        .get(id, `{"error":"${PROVIDER_REFUSAL}*`) as { n: number }
     ).n;
   }
   ownedSet(id: string, owner: string, state: State, reason: string | null = null) {
@@ -564,6 +596,11 @@ export class OperationsStore {
           "SELECT e.kind,e.observed,e.value FROM v5_events e JOIN v5_jobs j ON e.job=j.id WHERE j.repo=? AND j.kind=? AND e.kind!='remote_observation' ORDER BY e.id DESC LIMIT 10",
         )
         .all(repo, kind),
+      reasons: this.db
+        .prepare(
+          "SELECT j.state,j.reason,COUNT(*) items FROM v5_current c JOIN v5_jobs j ON j.id=c.id WHERE c.repo=? AND c.kind=? AND j.state IN ('pending','partial','paused','failed') AND j.reason IS NOT NULL GROUP BY j.state,j.reason ORDER BY j.state,j.reason",
+        )
+        .all(repo, kind) as { state: State; reason: string; items: number }[],
       perModel: this.db
         .prepare(
           "SELECT a.model,COUNT(*) attempts,SUM(a.latency) latencyMs,SUM(a.spend) reportedSpend FROM v5_attempts a JOIN v5_jobs j ON a.job=j.id WHERE j.repo=? AND j.kind=? GROUP BY a.model",

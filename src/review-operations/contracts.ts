@@ -48,6 +48,7 @@ export interface Evidence {
     remaining: string | null;
     reset: string | null;
     probes?: { route: string; digest: string; etag?: string | null }[];
+    rereadAt?: string;
   };
 }
 export const fingerprint = (e: Evidence): string => hash({ ...e, observedAt: undefined, health: undefined });
