@@ -57,7 +57,7 @@ export class OperationsStore {
   readonly db: Database.Database;
   constructor(file: string, readonly = false) {
     if (!readonly) mkdirSync(dirname(file), { recursive: true });
-    this.db = new Database(file, { readonly, fileMustExist: readonly, timeout: 1000 });
+    this.db = new Database(file, { readonly, fileMustExist: readonly, timeout: 5000 });
     if (!readonly) {
       // A dedicated database avoids migrations or reinterpretation of the V4 ledger.
       const existing = this.db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as { name: string }[];
@@ -88,8 +88,10 @@ export class OperationsStore {
         CREATE TABLE IF NOT EXISTS v5_events(id INTEGER PRIMARY KEY, job TEXT, kind TEXT, observed INTEGER, value TEXT);
         CREATE TABLE IF NOT EXISTS v5_attempt_accounts(attempt TEXT PRIMARY KEY,lease_key TEXT);
         CREATE TABLE IF NOT EXISTS v5_control(key TEXT PRIMARY KEY,owner TEXT,expires INTEGER);
-        CREATE TABLE IF NOT EXISTS v5_run_scope(run TEXT,repo TEXT,kind TEXT,PRIMARY KEY(run,repo,kind));
-        PRAGMA user_version=6;`);
+        CREATE TABLE IF NOT EXISTS v5_run_scope(run TEXT,repo TEXT,kind TEXT,PRIMARY KEY(run,repo,kind));`);
+      // Setting the version always takes the write lock, even to the same value. Opening a current database must
+      // not wait for the workers that are writing to it.
+      if (version !== 6) this.db.pragma("user_version = 6");
     }
   }
   close() {
